@@ -503,7 +503,7 @@ app.post("/api/manual-exit", async (req, res) => {
   state.s.activeTrade = null;
   state.s.signalStatus = "WAIT";
 
-  res.json({ ok: true, closedTrade: 
+  res.json({ ok: true, closedTrade: closedRow });
 });
 
 app.get("/api/multibaggers", (req, res) => {

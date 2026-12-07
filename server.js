@@ -14,6 +14,9 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json());
 
+const DEFAULT_LOT_SIZE = 75;
+const PER_LOT_BUDGET_STEP = 15000;
+
 const state = {
   config: {
     mode: "PAPER",
@@ -28,9 +31,16 @@ const state = {
     lastQuoteError: null,
     lastUpdatedAt: null,
     niftySpot: 25921.2,
+    lotSize: DEFAULT_LOT_SIZE,
     signalStatus: "WAIT",
     activeExpiry: null,
     optionChain: [],
+    kiteMargin: {
+      availableCash: 0,
+      netMargin: 0,
+      usableMargin: 0,
+      fetchedAt: null
+    },
     bigPlayer: {
       buildupType: "Long Buildup + Short Covering",
       pcr: 1.28,
@@ -50,13 +60,21 @@ let nfoInstrumentsCache = {
 };
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 
-function getLotPlan(capital) {
-  const cap = Math.max(15000, Number(capital) || 15000);
-  const lots = Math.max(1, Math.floor(cap / 15000));
+function getCurrentLotSize() {
+  const ls = Number(state.s.lotSize);
+  return Number.isFinite(ls) && ls > 0 ? ls : DEFAULT_LOT_SIZE;
+}
+
+function getLotPlanFromBudget(budget, lotSize = getCurrentLotSize()) {
+  const amt = Math.max(0, Number(budget) || 0);
+  const ls = Math.max(1, Number(lotSize) || DEFAULT_LOT_SIZE);
+  const lots = Math.max(1, Math.floor(amt / PER_LOT_BUDGET_STEP));
   return {
     finalLots: lots,
-    qty: lots * 75,
-    nextLotTarget: (lots + 1) * 15000
+    lotSize: ls,
+    qty: lots * ls,
+    nextLotTarget: (lots + 1) * PER_LOT_BUDGET_STEP,
+    effectiveBudget: Number(amt.toFixed(2))
   };
 }
 
@@ -67,6 +85,28 @@ function createKcClient() {
     kc.setAccessToken(state.config.accessToken);
   }
   return kc;
+}
+
+async function fetchKiteWalletMargin(kc) {
+  if (!kc || !state.config.accessToken) return state.s.kiteMargin;
+  try {
+    const margins = await kc.getMargins("equity");
+    const eq = margins && (margins.equity || margins);
+    const avail = eq && eq.available ? eq.available : {};
+    const liveBal = Number(avail.live_balance ?? avail.cash ?? 0);
+    const netBal = Number(eq && eq.net ? eq.net : liveBal);
+    const usable = Math.max(0, liveBal > 0 ? liveBal : netBal);
+
+    state.s.kiteMargin = {
+      availableCash: Number(liveBal.toFixed(2)),
+      netMargin: Number(netBal.toFixed(2)),
+      usableMargin: Number(usable.toFixed(2)),
+      fetchedAt: new Date().toISOString()
+    };
+  } catch (_) {
+    // Keep last known margin snapshot on transient error
+  }
+  return state.s.kiteMargin;
 }
 
 async function getCachedNiftyNfoInstruments(kc) {
@@ -86,7 +126,7 @@ async function getCachedNiftyNfoInstruments(kc) {
 }
 
 function selectNearestExpiryContracts(instruments, spot) {
-  if (!instruments.length) return { expiryStr: null, byStrike: {} };
+  if (!instruments.length) return { expiryStr: null, byStrike: {}, detectedLotSize: null };
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
 
@@ -100,7 +140,7 @@ function selectNearestExpiryContracts(instruments, spot) {
   ).sort();
 
   const chosenExpiry = uniqueExpiries[0] || null;
-  if (!chosenExpiry) return { expiryStr: null, byStrike: {} };
+  if (!chosenExpiry) return { expiryStr: null, byStrike: {}, detectedLotSize: null };
 
   const atm = Math.round(spot / 50) * 50;
   const minStrike = atm - 150;
@@ -112,15 +152,19 @@ function selectNearestExpiryContracts(instruments, spot) {
     return expStr === chosenExpiry && strike >= minStrike && strike <= maxStrike && strike % 50 === 0;
   });
 
+  let detectedLotSize = null;
   const byStrike = {};
   for (const inst of filtered) {
+    if (!detectedLotSize && Number(inst.lot_size) > 0) {
+      detectedLotSize = Number(inst.lot_size);
+    }
     const k = Number(inst.strike);
     if (!byStrike[k]) byStrike[k] = { strike: k, CE: null, PE: null };
     if (inst.instrument_type === "CE") byStrike[k].CE = inst;
     if (inst.instrument_type === "PE") byStrike[k].PE = inst;
   }
 
-  return { expiryStr: chosenExpiry, byStrike };
+  return { expiryStr: chosenExpiry, byStrike, detectedLotSize };
 }
 
 function updateActiveTradePnl() {
@@ -171,9 +215,14 @@ async function refreshLiveMarketData() {
     state.s.lastQuoteError = null;
     state.s.lastUpdatedAt = new Date().toISOString();
 
+    await fetchKiteWalletMargin(kc);
+
     const instruments = await getCachedNiftyNfoInstruments(kc);
-    const { expiryStr, byStrike } = selectNearestExpiryContracts(instruments, state.s.niftySpot);
+    const { expiryStr, byStrike, detectedLotSize } = selectNearestExpiryContracts(instruments, state.s.niftySpot);
     state.s.activeExpiry = expiryStr;
+    if (detectedLotSize && detectedLotSize > 0) {
+      state.s.lotSize = detectedLotSize;
+    }
 
     const symbolsToQuote = [];
     const strikesSorted = Object.keys(byStrike).map(Number).sort((a, b) => a - b);
@@ -325,12 +374,16 @@ app.get("/api/kite/callback", (req, res) => {
 
 app.get("/api/status", async (req, res) => {
   await refreshLiveMarketData();
+  const activeBudget = state.config.mode === "LIVE"
+    ? Number(state.s.kiteMargin && state.s.kiteMargin.usableMargin ? state.s.kiteMargin.usableMargin : 0)
+    : Number(state.config.capital || 15000);
+
   res.json({
     ok: true,
     config: {
       ...state.config,
       apiSecret: state.config.apiSecret ? "********" : "",
-      lotPlan: getLotPlan(state.config.capital)
+      lotPlan: getLotPlanFromBudget(activeBudget, getCurrentLotSize())
     },
     s: state.s
   });
@@ -351,8 +404,10 @@ app.post("/api/config", async (req, res) => {
     mode: state.config.mode,
     autoTrading: state.config.autoTrading,
     capital: state.config.capital,
+    lotSize: getCurrentLotSize(),
     connected: state.s.connected,
     niftySpot: state.s.niftySpot,
+    kiteMargin: state.s.kiteMargin,
     lastQuoteError: state.s.lastQuoteError
   });
 });
@@ -376,8 +431,10 @@ app.post("/api/kite/session", async (req, res) => {
     res.json({
       ok: true,
       accessToken: session.access_token,
+      lotSize: getCurrentLotSize(),
       connected: state.s.connected,
       niftySpot: state.s.niftySpot,
+      kiteMargin: state.s.kiteMargin,
       lastQuoteError: state.s.lastQuoteError
     });
   } catch (err) {
@@ -392,7 +449,6 @@ app.post("/api/trigger-sniper", async (req, res) => {
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
   const spot = Number(state.s.niftySpot || 25921.2);
   const atm = Math.round(spot / 50) * 50;
-  const lotPlan = getLotPlan(state.config.capital);
 
   const chainRow = state.s.optionChain.find(r => Number(r.strike) === atm);
   const liveLegPrice = chainRow ? (dir === "PE" ? chainRow.peLtp : chainRow.ceLtp) : 0;
@@ -401,8 +457,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
     ? (dir === "PE" ? chainRow.peSymbol : chainRow.ceSymbol)
     : `NIFTY ${atm} ${dir}`;
 
-  let orderId = null;
-  let isRealOrder = false;
+  const activeLotSize = Number(chainRow && (dir === "PE" ? chainRow.peLotSize : chainRow.ceLotSize)) || getCurrentLotSize();
 
   if (state.config.mode === "LIVE") {
     if (!state.config.accessToken) {
@@ -412,17 +467,59 @@ app.post("/api/trigger-sniper", async (req, res) => {
     if (!kc) {
       return res.status(500).json({ error: "Kite client initialize nahi hua" });
     }
+
+    const walletInfo = await fetchKiteWalletMargin(kc);
+    const usableWallet = Number(walletInfo && walletInfo.usableMargin ? walletInfo.usableMargin : 0);
+    const oneLotCost = Number((entryPrice * activeLotSize).toFixed(2));
+
+    if (usableWallet <= 0 || usableWallet < oneLotCost) {
+      return res.status(400).json({
+        error: `Kite Wallet Margin Kam Hai: Available ₹${usableWallet.toFixed(0)} | 1 Lot (${activeLotSize} Qty @ ₹${entryPrice}) ke liye कम से कम ₹${oneLotCost.toFixed(0)} chahiye`
+      });
+    }
+
+    const budgetLots = Math.max(1, Math.floor(usableWallet / PER_LOT_BUDGET_STEP));
+    const affordableLots = Math.max(1, Math.floor(usableWallet / Math.max(1, oneLotCost)));
+    const finalLots = Math.max(1, Math.min(budgetLots, affordableLots));
+    const finalQty = finalLots * activeLotSize;
+
     try {
       const liveResp = await kc.placeOrder("regular", {
         exchange: "NFO",
         tradingsymbol: tradingSymbol,
         transaction_type: "BUY",
-        quantity: lotPlan.qty,
+        quantity: finalQty,
         product: "MIS",
         order_type: "MARKET"
       });
-      orderId = (liveResp && liveResp.order_id) || `KITE-${Date.now()}`;
-      isRealOrder = true;
+      const orderId = (liveResp && liveResp.order_id) || `KITE-${Date.now()}`;
+
+      state.s.activeTrade = {
+        side: dir,
+        symbol: tradingSymbol,
+        strike: atm,
+        mode: "LIVE",
+        isRealOrder: true,
+        orderId,
+        walletMarginUsed: usableWallet,
+        lotSize: activeLotSize,
+        lots: finalLots,
+        qty: finalQty,
+        entryPrice,
+        ltp: entryPrice,
+        sl: +(entryPrice - 15).toFixed(2),
+        target: +(entryPrice + 40).toFixed(2),
+        unrealizedPnl: 0
+      };
+      state.s.signalStatus = `REAL ${dir} #${orderId}`;
+      return res.json({
+        ok: true,
+        isRealOrder: true,
+        orderId,
+        lotSize: activeLotSize,
+        kiteMargin: state.s.kiteMargin,
+        activeTrade: state.s.activeTrade
+      });
     } catch (err) {
       return res.status(400).json({
         error: `Real Kite Order Failed: ${(err && err.message) || "Broker rejected order"}`
@@ -430,23 +527,25 @@ app.post("/api/trigger-sniper", async (req, res) => {
     }
   }
 
+  const paperPlan = getLotPlanFromBudget(state.config.capital, activeLotSize);
   state.s.activeTrade = {
     side: dir,
     symbol: tradingSymbol,
     strike: atm,
-    mode: state.config.mode,
-    isRealOrder,
-    orderId,
-    lots: lotPlan.finalLots,
-    qty: lotPlan.qty,
+    mode: "PAPER",
+    isRealOrder: false,
+    orderId: null,
+    lotSize: activeLotSize,
+    lots: paperPlan.finalLots,
+    qty: paperPlan.qty,
     entryPrice,
     ltp: entryPrice,
     sl: +(entryPrice - 15).toFixed(2),
     target: +(entryPrice + 40).toFixed(2),
     unrealizedPnl: 0
   };
-  state.s.signalStatus = isRealOrder ? `REAL ${dir} #${orderId}` : `PAPER ${dir} ACTIVE`;
-  res.json({ ok: true, isRealOrder, orderId, activeTrade: state.s.activeTrade });
+  state.s.signalStatus = `PAPER ${dir} ACTIVE`;
+  return res.json({ ok: true, isRealOrder: false, orderId: null, lotSize: activeLotSize, activeTrade: state.s.activeTrade });
 });
 
 app.post("/api/manual-exit", async (req, res) => {
@@ -491,6 +590,7 @@ app.post("/api/manual-exit", async (req, res) => {
     mode: t.mode || "PAPER",
     isRealOrder: Boolean(t.isRealOrder),
     orderId: exitOrderId || t.orderId || null,
+    lotSize: t.lotSize || getCurrentLotSize(),
     lots: t.lots,
     qty: t.qty,
     entryPrice: t.entryPrice,
@@ -503,7 +603,7 @@ app.post("/api/manual-exit", async (req, res) => {
   state.s.activeTrade = null;
   state.s.signalStatus = "WAIT";
 
-  res.json({ ok: true, closedTrade: closedRow });
+  return res.json({ ok: true, closedTrade: closedRow });
 });
 
 app.get("/api/multibaggers", (req, res) => {

@@ -17,11 +17,20 @@ app.use(express.json());
 const DEFAULT_LOT_SIZE = 75;
 const PER_LOT_BUDGET_STEP = 15000;
 
+// Optional high-impact event windows (IST): { label, start: "HH:MM", end: "HH:MM", dates?: ["YYYY-MM-DD"] }
+const HIGH_IMPACT_WINDOWS = [
+  { label: "RBI Policy / MPC Window", start: "09:55", end: "10:15" },
+  { label: "US Macro / Global Volatility Guard", start: "19:00", end: "19:15" }
+];
+
 const state = {
   config: {
     mode: "PAPER",
     autoTrading: false,
     capital: 15000,
+    dailyLossLimit: 2500,
+    cooldownLosses: 2,
+    cooldownMinutes: 15,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
     apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
     accessToken: process.env.KITE_ACCESS_TOKEN || ""
@@ -35,6 +44,22 @@ const state = {
     signalStatus: "WAIT",
     activeExpiry: null,
     optionChain: [],
+    indicators: {
+      hasRealCandles: false,
+      source: "NO_CANDLES",
+      emaSpreadPts: null,
+      vwapDiffPts: null,
+      adx14: null,
+      orbPts: null,
+      error: null
+    },
+    newsGuard: {
+      status: "LOCKED",
+      safe: false,
+      reason: "Awaiting live feed & market schedule check"
+    },
+    consecutiveLosses: 0,
+    cooldownUntil: null,
     kiteMargin: {
       availableCash: 0,
       netMargin: 0,
@@ -58,7 +83,245 @@ let nfoInstrumentsCache = {
   items: [],
   fetchedAt: 0
 };
+let candleCache = {
+  candles: [],
+  fetchedAt: 0
+};
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+const CANDLE_CACHE_MS = 25000;
+
+function getIstParts(dateObj = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(dateObj);
+
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  return {
+    dateStr: `${map.year}-${map.month}-${map.day}`,
+    hhmm: `${map.hour}:${map.minute}`
+  };
+}
+
+function evaluateNewsAndEventGuard(connected) {
+  const ist = getIstParts();
+
+  for (const win of HIGH_IMPACT_WINDOWS) {
+    if (Array.isArray(win.dates) && win.dates.length > 0 && !win.dates.includes(ist.dateStr)) {
+      continue;
+    }
+    if (ist.hhmm >= win.start && ist.hhmm <= win.end) {
+      return {
+        status: "EVENT LOCK",
+        safe: false,
+        reason: `${win.label} (${win.start}–${win.end} IST)`
+      };
+    }
+  }
+
+  // Block entries during first 5 mins of cash open (09:15–09:20) and after regular session (post 15:45)
+  if (ist.hhmm >= "09:15" && ist.hhmm < "09:20") {
+    return {
+      status: "OPENING GUARD",
+      safe: false,
+      reason: "First 5-min opening volatility guard active (09:15–09:20 IST)"
+    };
+  }
+
+  if (ist.hhmm > "15:45" || ist.hhmm < "09:15") {
+    return {
+      status: "OFF-HOURS",
+      safe: false,
+      reason: "Outside regular NSE trading window"
+    };
+  }
+
+  if (!connected) {
+    return {
+      status: "FEED OFFLINE",
+      safe: false,
+      reason: "Kite live feed disconnected"
+    };
+  }
+
+  return {
+    status: "SAFE",
+    safe: true,
+    reason: "No active event restriction"
+  };
+}
+
+function calcEMA(values, period) {
+  if (!Array.isArray(values) || values.length < period) return null;
+  const k = 2 / (period + 1);
+  let ema = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function calcSessionVWAP(candles, todayDateStr) {
+  const dayCandles = (candles || []).filter(c => {
+    const d = getIstParts(new Date(c.date));
+    return d.dateStr === todayDateStr && Number(c.volume || 0) > 0;
+  });
+  if (!dayCandles.length) return null;
+
+  let cumPV = 0;
+  let cumVol = 0;
+  for (const c of dayCandles) {
+    const typical = (Number(c.high) + Number(c.low) + Number(c.close)) / 3;
+    const vol = Number(c.volume || 0);
+    cumPV += typical * vol;
+    cumVol += vol;
+  }
+  return cumVol > 0 ? cumPV / cumVol : null;
+}
+
+function calcADX14(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length < period + 2) return null;
+
+  const trList = [];
+  const plusDmList = [];
+  const minusDmList = [];
+
+  for (let i = 1; i < candles.length; i++) {
+    const curr = candles[i];
+    const prev = candles[i - 1];
+    const high = Number(curr.high);
+    const low = Number(curr.low);
+    const prevHigh = Number(prev.high);
+    const prevLow = Number(prev.low);
+    const prevClose = Number(prev.close);
+
+    const tr = Math.max(
+      high - low,
+      Math.abs(high - prevClose),
+      Math.abs(low - prevClose)
+    );
+    const upMove = high - prevHigh;
+    const downMove = prevLow - low;
+
+    const plusDm = (upMove > downMove && upMove > 0) ? upMove : 0;
+    const minusDm = (downMove > upMove && downMove > 0) ? downMove : 0;
+
+    trList.push(tr);
+    plusDmList.push(plusDm);
+    minusDmList.push(minusDm);
+  }
+
+  if (trList.length < period) return null;
+
+  let smoothTR = trList.slice(0, period).reduce((a, b) => a + b, 0);
+  let smoothPlusDM = plusDmList.slice(0, period).reduce((a, b) => a + b, 0);
+  let smoothMinusDM = minusDmList.slice(0, period).reduce((a, b) => a + b, 0);
+
+  const dxList = [];
+  for (let i = period; i < trList.length; i++) {
+    if (i > period) {
+      smoothTR = smoothTR - (smoothTR / period) + trList[i];
+      smoothPlusDM = smoothPlusDM - (smoothPlusDM / period) + plusDmList[i];
+      smoothMinusDM = smoothMinusDM - (smoothMinusDM / period) + minusDmList[i];
+    }
+    if (smoothTR > 0) {
+      const plusDI = (smoothPlusDM / smoothTR) * 100;
+      const minusDI = (smoothMinusDM / smoothTR) * 100;
+      const diSum = plusDI + minusDI;
+      if (diSum > 0) {
+        dxList.push((Math.abs(plusDI - minusDI) / diSum) * 100);
+      }
+    }
+  }
+
+  if (dxList.length < period) return null;
+  let adx = dxList.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < dxList.length; i++) {
+    adx = ((adx * (period - 1)) + dxList[i]) / period;
+  }
+  return Number(adx.toFixed(1));
+}
+
+async function computeRealIndicators(kc, spot) {
+  const ist = getIstParts();
+  const now = Date.now();
+
+  if (candleCache.candles.length > 0 && (now - candleCache.fetchedAt) < CANDLE_CACHE_MS) {
+    // Reuse recent 5m candles
+  } else {
+    try {
+      // NIFTY 50 index instrument_token on Kite is 256265
+      const fromDate = new Date(now - 5 * 24 * 60 * 60 * 1000);
+      const toDate = new Date(now);
+      const hist = await kc.getHistoricalData(256265, "5minute", fromDate, toDate, false);
+      if (Array.isArray(hist) && hist.length > 0) {
+        candleCache = { candles: hist, fetchedAt: now };
+      }
+    } catch (err) {
+      state.s.indicators = {
+        hasRealCandles: false,
+        source: "CANDLE_ERROR",
+        emaSpreadPts: null,
+        vwapDiffPts: null,
+        adx14: null,
+        orbPts: null,
+        error: (err && err.message) || "Historical 5m fetch failed"
+      };
+      return;
+    }
+  }
+
+  const candles = candleCache.candles;
+  if (!candles.length) {
+    state.s.indicators = {
+      hasRealCandles: false,
+      source: "NO_CANDLES",
+      emaSpreadPts: null,
+      vwapDiffPts: null,
+      adx14: null,
+      orbPts: null,
+      error: "No 5m candles returned"
+    };
+    return;
+  }
+
+  const closes = candles.map(c => Number(c.close)).filter(n => Number.isFinite(n));
+  const ema9 = calcEMA(closes, 9);
+  const ema21 = calcEMA(closes, 21);
+  const emaSpreadPts = (ema9 !== null && ema21 !== null) ? Number((ema9 - ema21).toFixed(1)) : null;
+
+  const vwap = calcSessionVWAP(candles, ist.dateStr);
+  const vwapDiffPts = (vwap !== null && Number.isFinite(spot)) ? Number((spot - vwap).toFixed(1)) : null;
+
+  const adx14 = calcADX14(candles, 14);
+
+  const todayCandles = candles.filter(c => getIstParts(new Date(c.date)).dateStr === ist.dateStr);
+  let orbPts = null;
+  if (todayCandles.length >= 3) {
+    const openingSlice = todayCandles.slice(0, 3); // First 15 mins (3 x 5m)
+    const orbHigh = Math.max(...openingSlice.map(c => Number(c.high)));
+    const orbLow = Math.min(...openingSlice.map(c => Number(c.low)));
+    if (spot > orbHigh) orbPts = Number((spot - orbHigh).toFixed(1));
+    else if (spot < orbLow) orbPts = Number((spot - orbLow).toFixed(1));
+    else orbPts = 0;
+  }
+
+  state.s.indicators = {
+    hasRealCandles: emaSpreadPts !== null && adx14 !== null,
+    source: "KITE_5M_CANDLES",
+    emaSpreadPts,
+    vwapDiffPts,
+    adx14,
+    orbPts,
+    error: null
+  };
+}
 
 function getCurrentLotSize() {
   const ls = Number(state.s.lotSize);
@@ -76,6 +339,13 @@ function getLotPlanFromBudget(budget, lotSize = getCurrentLotSize()) {
     nextLotTarget: (lots + 1) * PER_LOT_BUDGET_STEP,
     effectiveBudget: Number(amt.toFixed(2))
   };
+}
+
+function getTodayRealizedPnl() {
+  const { dateStr } = getIstParts();
+  return state.s.tradeHistory
+    .filter(row => !row.date || row.date === dateStr)
+    .reduce((sum, row) => sum + Number(row.netPnl || 0), 0);
 }
 
 function createKcClient() {
@@ -103,9 +373,7 @@ async function fetchKiteWalletMargin(kc) {
       usableMargin: Number(usable.toFixed(2)),
       fetchedAt: new Date().toISOString()
     };
-  } catch (_) {
-    // Keep last known margin snapshot on transient error
-  }
+  } catch (_) {}
   return state.s.kiteMargin;
 }
 
@@ -189,15 +457,19 @@ function updateActiveTradePnl() {
 }
 
 async function refreshLiveMarketData() {
+  state.s.newsGuard = evaluateNewsAndEventGuard(state.s.connected);
+
   const kc = createKcClient();
   if (!kc) {
     state.s.connected = false;
     state.s.lastQuoteError = !KiteConnect ? "kiteconnect package missing" : "Kite API key missing";
+    state.s.newsGuard = evaluateNewsAndEventGuard(false);
     return;
   }
   if (!state.config.accessToken) {
     state.s.connected = false;
     state.s.lastQuoteError = "Access token not set on server";
+    state.s.newsGuard = evaluateNewsAndEventGuard(false);
     return;
   }
 
@@ -207,6 +479,7 @@ async function refreshLiveMarketData() {
     if (!spotQuote || typeof spotQuote.last_price !== "number" || spotQuote.last_price <= 0) {
       state.s.connected = false;
       state.s.lastQuoteError = "Empty quote returned for NSE:NIFTY 50";
+      state.s.newsGuard = evaluateNewsAndEventGuard(false);
       return;
     }
 
@@ -214,8 +487,10 @@ async function refreshLiveMarketData() {
     state.s.connected = true;
     state.s.lastQuoteError = null;
     state.s.lastUpdatedAt = new Date().toISOString();
+    state.s.newsGuard = evaluateNewsAndEventGuard(true);
 
     await fetchKiteWalletMargin(kc);
+    await computeRealIndicators(kc, state.s.niftySpot);
 
     const instruments = await getCachedNiftyNfoInstruments(kc);
     const { expiryStr, byStrike, detectedLotSize } = selectNearestExpiryContracts(instruments, state.s.niftySpot);
@@ -262,6 +537,8 @@ async function refreshLiveMarketData() {
           strike: k,
           ceSymbol: ceInst ? ceInst.tradingsymbol : null,
           peSymbol: peInst ? peInst.tradingsymbol : null,
+          ceLotSize: ceInst && Number(ceInst.lot_size) > 0 ? Number(ceInst.lot_size) : getCurrentLotSize(),
+          peLotSize: peInst && Number(peInst.lot_size) > 0 ? Number(peInst.lot_size) : getCurrentLotSize(),
           ceLtp,
           peLtp,
           callOiLakhs,
@@ -285,6 +562,7 @@ async function refreshLiveMarketData() {
   } catch (err) {
     state.s.connected = false;
     state.s.lastQuoteError = (err && (err.message || JSON.stringify(err))) || "Quote fetch failed";
+    state.s.newsGuard = evaluateNewsAndEventGuard(false);
   }
 }
 
@@ -364,7 +642,7 @@ app.get("/", (req, res) => {
   if (request_token) {
     return res.send(renderOneClickCallbackPage(request_token, status || action || "LOGIN SUCCESS"));
   }
-  res.json({ ok: true, service: "Ritesh Patidar Fresh Kite Bridge", statusEndpoint: "/api/status" });
+  res.json({ ok: true, service: "Ritesh Patidar Sniper Bridge", statusEndpoint: "/api/status" });
 });
 
 app.get("/api/kite/callback", (req, res) => {
@@ -390,10 +668,13 @@ app.get("/api/status", async (req, res) => {
 });
 
 app.post("/api/config", async (req, res) => {
-  const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
+  const { mode, autoTrading, capital, dailyLossLimit, cooldownLosses, cooldownMinutes, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
   if (typeof autoTrading === "boolean") state.config.autoTrading = autoTrading;
   if (capital) state.config.capital = Number(capital) || 15000;
+  if (Number(dailyLossLimit) > 0) state.config.dailyLossLimit = Number(dailyLossLimit);
+  if (Number(cooldownLosses) >= 1) state.config.cooldownLosses = Number(cooldownLosses);
+  if (Number(cooldownMinutes) >= 1) state.config.cooldownMinutes = Number(cooldownMinutes);
   if (apiKey) state.config.apiKey = String(apiKey).trim();
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
   if (accessToken) state.config.accessToken = String(accessToken).trim();
@@ -404,9 +685,12 @@ app.post("/api/config", async (req, res) => {
     mode: state.config.mode,
     autoTrading: state.config.autoTrading,
     capital: state.config.capital,
+    dailyLossLimit: state.config.dailyLossLimit,
     lotSize: getCurrentLotSize(),
     connected: state.s.connected,
     niftySpot: state.s.niftySpot,
+    indicators: state.s.indicators,
+    newsGuard: state.s.newsGuard,
     kiteMargin: state.s.kiteMargin,
     lastQuoteError: state.s.lastQuoteError
   });
@@ -446,7 +730,19 @@ app.post("/api/trigger-sniper", async (req, res) => {
   if (state.s.activeTrade) {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
+
+  const todayPnl = getTodayRealizedPnl();
+  if (todayPnl <= -Math.abs(Number(state.config.dailyLossLimit || 2500))) {
+    return res.status(400).json({ error: `Daily Loss Limit (₹${state.config.dailyLossLimit}) hit. New trades blocked today.` });
+  }
+
+  if (state.s.cooldownUntil && Date.now() < Number(state.s.cooldownUntil)) {
+    const remSec = Math.ceil((Number(state.s.cooldownUntil) - Date.now()) / 1000);
+    return res.status(400).json({ error: `Trade Cooldown active (${remSec}s remaining after consecutive losses).` });
+  }
+
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
+  const reason = (req.body && req.body.reason) || "7/7 Sniper Signal";
   const spot = Number(state.s.niftySpot || 25921.2);
   const atm = Math.round(spot / 50) * 50;
 
@@ -496,6 +792,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
 
       state.s.activeTrade = {
         side: dir,
+        reason,
         symbol: tradingSymbol,
         strike: atm,
         mode: "LIVE",
@@ -530,6 +827,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
   const paperPlan = getLotPlanFromBudget(state.config.capital, activeLotSize);
   state.s.activeTrade = {
     side: dir,
+    reason,
     symbol: tradingSymbol,
     strike: atm,
     mode: "PAPER",
@@ -576,17 +874,26 @@ app.post("/api/manual-exit", async (req, res) => {
   }
 
   const now = new Date();
-  const ist = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-  const yyyy = ist.getFullYear();
-  const mm = String(ist.getMonth() + 1).padStart(2, "0");
-  const dd = String(ist.getDate()).padStart(2, "0");
+  const ist = getIstParts(now);
+  const netPnl = Number(t.unrealizedPnl || 0);
+
+  if (netPnl < 0) {
+    state.s.consecutiveLosses += 1;
+    if (state.s.consecutiveLosses >= Number(state.config.cooldownLosses || 2)) {
+      state.s.cooldownUntil = Date.now() + Number(state.config.cooldownMinutes || 15) * 60 * 1000;
+    }
+  } else {
+    state.s.consecutiveLosses = 0;
+    state.s.cooldownUntil = null;
+  }
 
   const closedRow = {
     id: Date.now(),
     timestamp: now.toISOString(),
-    date: `${yyyy}-${mm}-${dd}`,
-    time: ist.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+    date: ist.dateStr,
+    time: ist.hhmm,
     symbol: t.symbol,
+    reason: t.reason || (t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off"),
     mode: t.mode || "PAPER",
     isRealOrder: Boolean(t.isRealOrder),
     orderId: exitOrderId || t.orderId || null,
@@ -595,8 +902,7 @@ app.post("/api/manual-exit", async (req, res) => {
     qty: t.qty,
     entryPrice: t.entryPrice,
     exitPrice: t.ltp,
-    reason: t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off",
-    netPnl: Number(t.unrealizedPnl || 0)
+    netPnl
   };
 
   state.s.tradeHistory.unshift(closedRow);

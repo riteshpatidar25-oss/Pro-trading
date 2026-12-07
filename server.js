@@ -141,25 +141,90 @@ setInterval(() => {
   refreshLiveNiftyQuote().catch(() => {});
 }, 3000);
 
+function renderOneClickCallbackPage(reqToken, statusText) {
+  const safeToken = String(reqToken || "").replace(/"/g, "&quot;");
+  return `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <title>1-Click Kite Token Generator</title>
+      <style>
+        body { font-family: system-ui, sans-serif; background: #06140d; color: #f3f7f4; padding: 20px; }
+        .box { max-width: 520px; margin: 0 auto; background: #0c2217; border: 1px solid #1e4b34; border-radius: 16px; padding: 18px; }
+        button { width: 100%; background: #22c55e; color: #05120c; border: none; border-radius: 12px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; margin-top: 12px; }
+        .code { background: #07160f; padding: 10px; border-radius: 10px; font-family: monospace; font-size: 12px; word-break: break-all; color: #a3e635; margin-top: 8px; }
+        .muted { color: #9ab8a8; font-size: 13px; margin-top: 8px; }
+        .out { margin-top: 14px; font-size: 13px; line-height: 1.5; }
+      </style>
+    </head>
+    <body>
+      <div class="box">
+        <h2>Zerodha Kite 1-Click Session</h2>
+        <p class="muted">Status: <strong>${statusText || "READY"}</strong></p>
+        <div class="muted">Captured Request Token:</div>
+        <div class="code" id="rtBox">${safeToken || "Not found in URL"}</div>
+        <button id="genBtn" onclick="generateNow()">⚡ Generate Daily Access Token (1-Click)</button>
+        <div class="out" id="resultBox"></div>
+      </div>
+      <script>
+        async function generateNow() {
+          const rt = document.getElementById("rtBox").textContent.trim();
+          const out = document.getElementById("resultBox");
+          const btn = document.getElementById("genBtn");
+          if (!rt || rt === "Not found in URL") {
+            out.innerHTML = '<span style="color:#f87171;">No request_token found in URL. Please login via Kite first.</span>';
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = "Generating...";
+          try {
+            const res = await fetch("/api/kite/session", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ requestToken: rt })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+              out.innerHTML = '<span style="color:#f87171;">Error: ' + (data.error || "Session failed") + '</span>';
+            } else {
+              out.innerHTML =
+                '<div style="color:#4ade80;font-weight:700;">✅ Daily Access Token Generated & Saved!</div>' +
+                '<div class="code">' + data.accessToken + '</div>' +
+                '<div class="muted">Kite Connected: <strong>' + data.connected + '</strong> | Nifty Spot: <strong>' + data.niftySpot + '</strong></div>' +
+                (data.lastQuoteError ? '<div style="color:#fbbf24;margin-top:6px;">Quote Note: ' + data.lastQuoteError + '</div>' : '') +
+                '<div class="muted" style="margin-top:8px;">Ab apne HTML app mein jaakar 🔄 tap karein.</div>';
+            }
+          } catch (e) {
+            out.innerHTML = '<span style="color:#f87171;">Network error: ' + e.message + '</span>';
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "⚡ Generate Daily Access Token (1-Click)";
+          }
+        }
+      </script>
+    </body>
+    </html>
+  `;
+}
+
 app.get("/", (req, res) => {
-  res.json({ ok: true, service: "Ritesh Patidar Fresh Kite Bridge", statusEndpoint: "/api/status" });
+  const { request_token, status, action } = req.query || {};
+  if (request_token) {
+    return res.send(renderOneClickCallbackPage(request_token, status || action || "LOGIN SUCCESS"));
+  }
+  res.json({
+    ok: true,
+    service: "Ritesh Patidar Fresh Kite Bridge",
+    statusEndpoint: "/api/status",
+    callbackEndpoint: "/api/kite/callback"
+  });
 });
 
 app.get("/api/kite/callback", (req, res) => {
   const { request_token, status, action } = req.query || {};
-  res.send(`
-    <html>
-      <body style="font-family:sans-serif;background:#06140d;color:#f3f7f4;padding:24px;">
-        <h2>Kite Login Callback</h2>
-        <p>Status: <strong>${status || action || "OK"}</strong></p>
-        <p>Request Token:</p>
-        <code style="display:block;padding:12px;background:#0d2418;border-radius:8px;word-break:break-all;color:#a3e635;">
-          ${request_token || "No request_token in URL"}
-        </code>
-        <p style="margin-top:16px;color:#93b0a0;">Is request_token ko copy karke apne HTML app ke Kite Setup tab mein paste karein aur Generate & Save Daily Token dabayein.</p>
-      </body>
-    </html>
-  `);
+  res.send(renderOneClickCallbackPage(request_token, status || action || "OK"));
 });
 
 app.get("/api/status", async (req, res) => {

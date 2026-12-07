@@ -24,6 +24,8 @@ const state = {
   },
   s: {
     connected: false,
+    lastQuoteError: null,
+    lastUpdatedAt: null,
     niftySpot: 24539.0,
     signalStatus: "WAIT",
     checklist: {
@@ -90,20 +92,48 @@ function updateActiveTradePnl() {
 
 async function refreshLiveNiftyQuote() {
   const kc = createKcClient();
-  if (!kc || !state.config.accessToken) {
+  if (!kc) {
     state.s.connected = false;
+    state.s.lastQuoteError = !KiteConnect
+      ? "kiteconnect package missing in package.json"
+      : "Kite API key missing";
     return;
   }
+  if (!state.config.accessToken) {
+    state.s.connected = false;
+    state.s.lastQuoteError = "Access token not set on server";
+    return;
+  }
+
   try {
-    const quotes = await kc.getQuote(["NSE:NIFTY 50"]);
-    const q = quotes && quotes["NSE:NIFTY 50"];
-    if (q && typeof q.last_price === "number" && q.last_price > 0) {
-      state.s.niftySpot = Number(q.last_price.toFixed(2));
+    let lastPrice = null;
+    try {
+      const quotes = await kc.getQuote(["NSE:NIFTY 50"]);
+      const q = quotes && quotes["NSE:NIFTY 50"];
+      if (q && typeof q.last_price === "number" && q.last_price > 0) {
+        lastPrice = q.last_price;
+      }
+    } catch (_) {
+      const ltpData = await kc.getLTP(["NSE:NIFTY 50"]);
+      const item = ltpData && ltpData["NSE:NIFTY 50"];
+      if (item && typeof item.last_price === "number" && item.last_price > 0) {
+        lastPrice = item.last_price;
+      }
+    }
+
+    if (lastPrice !== null) {
+      state.s.niftySpot = Number(lastPrice.toFixed(2));
       state.s.connected = true;
+      state.s.lastQuoteError = null;
+      state.s.lastUpdatedAt = new Date().toISOString();
       updateActiveTradePnl();
+    } else {
+      state.s.connected = false;
+      state.s.lastQuoteError = "Empty quote returned for NSE:NIFTY 50";
     }
   } catch (err) {
     state.s.connected = false;
+    state.s.lastQuoteError = (err && (err.message || JSON.stringify(err))) || "Quote fetch failed";
   }
 }
 
@@ -111,18 +141,22 @@ setInterval(() => {
   refreshLiveNiftyQuote().catch(() => {});
 }, 3000);
 
+app.get("/", (req, res) => {
+  res.json({ ok: true, service: "Ritesh Patidar Trading Bridge", statusEndpoint: "/api/status" });
+});
+
 app.get("/api/kite/callback", (req, res) => {
   const { request_token, status, action } = req.query || {};
   res.send(`
     <html>
       <body style="font-family:sans-serif;background:#06140d;color:#f3f7f4;padding:24px;">
-        <h2>Kite Callback Received</h2>
+        <h2>Kite Login Callback</h2>
         <p>Status: <strong>${status || action || "OK"}</strong></p>
         <p>Request Token:</p>
         <code style="display:block;padding:12px;background:#0d2418;border-radius:8px;word-break:break-all;color:#a3e635;">
-          ${request_token || "No request_token found in query"}
+          ${request_token || "No request_token in URL"}
         </code>
-        <p style="margin-top:16px;color:#93b0a0;">Is request_token ko copy karke apne trading terminal ke Kite Setup tab mein paste karein.</p>
+        <p style="margin-top:16px;color:#93b0a0;">Is request_token ko copy karke apne HTML app ke Kite Setup tab mein paste karein aur Generate & Save Daily Token dabayein.</p>
       </body>
     </html>
   `);
@@ -141,7 +175,7 @@ app.get("/api/status", async (req, res) => {
   });
 });
 
-app.post("/api/config", (req, res) => {
+app.post("/api/config", async (req, res) => {
   const { mode, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
   if (capital) state.config.capital = Number(capital) || 15000;
@@ -149,8 +183,15 @@ app.post("/api/config", (req, res) => {
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
   if (accessToken) state.config.accessToken = String(accessToken).trim();
 
-  refreshLiveNiftyQuote().catch(() => {});
-  res.json({ ok: true, mode: state.config.mode, capital: state.config.capital });
+  await refreshLiveNiftyQuote();
+  res.json({
+    ok: true,
+    mode: state.config.mode,
+    capital: state.config.capital,
+    connected: state.s.connected,
+    niftySpot: state.s.niftySpot,
+    lastQuoteError: state.s.lastQuoteError
+  });
 });
 
 app.post("/api/kite/session", async (req, res) => {
@@ -172,9 +213,14 @@ app.post("/api/kite/session", async (req, res) => {
     state.config.apiKey = kKey;
     state.config.apiSecret = kSecret;
     state.config.accessToken = session.access_token;
-    state.s.connected = true;
     await refreshLiveNiftyQuote();
-    res.json({ ok: true, accessToken: session.access_token });
+    res.json({
+      ok: true,
+      accessToken: session.access_token,
+      connected: state.s.connected,
+      niftySpot: state.s.niftySpot,
+      lastQuoteError: state.s.lastQuoteError
+    });
   } catch (err) {
     res.status(401).json({ error: err.message || "Failed to generate Kite session" });
   }

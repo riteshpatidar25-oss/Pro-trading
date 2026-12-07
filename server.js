@@ -17,6 +17,7 @@ app.use(express.json());
 const state = {
   config: {
     mode: "PAPER",
+    autoTrading: false,
     capital: 15000,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
     apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
@@ -25,32 +26,10 @@ const state = {
   s: {
     connected: false,
     lastQuoteError: null,
+    lastOrderInfo: null,
     lastUpdatedAt: null,
     niftySpot: 24539.0,
     signalStatus: "WAIT",
-    checklist: {
-      mtfTrend: false,
-      rangeBreakout: false,
-      momentumAdxRsi: false,
-      vwapAlignment: false,
-      bigPlayerOi: false,
-      newsSafe: true,
-      noDecayWindow: true
-    },
-    bigPlayer: {
-      buildupType: "Long Buildup + Short Covering",
-      pcr: 1.12,
-      smartMoneyBias: "BULLISH",
-      callOiChange: "-9.4L (Unwinding)",
-      putOiChange: "+24.1L (Writing)"
-    },
-    newsGuard: {
-      status: "SAFE",
-      headlines: [
-        { title: "Institutional index positioning steady; no shock event" },
-        { title: "Hard Exit: 3:15 PM IST intraday discipline" }
-      ]
-    },
     activeTrade: null,
     tradeHistory: [],
     alerts: []
@@ -95,7 +74,7 @@ async function refreshLiveNiftyQuote() {
   if (!kc) {
     state.s.connected = false;
     state.s.lastQuoteError = !KiteConnect
-      ? "kiteconnect package missing in package.json"
+      ? "kiteconnect package missing"
       : "Kite API key missing";
     return;
   }
@@ -174,7 +153,7 @@ function renderOneClickCallbackPage(reqToken, statusText) {
           const out = document.getElementById("resultBox");
           const btn = document.getElementById("genBtn");
           if (!rt || rt === "Not found in URL") {
-            out.innerHTML = '<span style="color:#f87171;">No request_token found in URL. Please login via Kite first.</span>';
+            out.innerHTML = '<span style="color:#f87171;">No request_token found in URL.</span>';
             return;
           }
           btn.disabled = true;
@@ -193,8 +172,7 @@ function renderOneClickCallbackPage(reqToken, statusText) {
                 '<div style="color:#4ade80;font-weight:700;">✅ Daily Access Token Generated & Saved!</div>' +
                 '<div class="code">' + data.accessToken + '</div>' +
                 '<div class="muted">Kite Connected: <strong>' + data.connected + '</strong> | Nifty Spot: <strong>' + data.niftySpot + '</strong></div>' +
-                (data.lastQuoteError ? '<div style="color:#fbbf24;margin-top:6px;">Quote Note: ' + data.lastQuoteError + '</div>' : '') +
-                '<div class="muted" style="margin-top:8px;">Ab apne HTML app mein jaakar 🔄 tap karein.</div>';
+                '<div class="muted" style="margin-top:8px;">Ab apne HTML app mein jaakar ↻ tap karein.</div>';
             }
           } catch (e) {
             out.innerHTML = '<span style="color:#f87171;">Network error: ' + e.message + '</span>';
@@ -214,12 +192,7 @@ app.get("/", (req, res) => {
   if (request_token) {
     return res.send(renderOneClickCallbackPage(request_token, status || action || "LOGIN SUCCESS"));
   }
-  res.json({
-    ok: true,
-    service: "Ritesh Patidar Fresh Kite Bridge",
-    statusEndpoint: "/api/status",
-    callbackEndpoint: "/api/kite/callback"
-  });
+  res.json({ ok: true, service: "Ritesh Patidar Fresh Kite Bridge", statusEndpoint: "/api/status" });
 });
 
 app.get("/api/kite/callback", (req, res) => {
@@ -241,8 +214,9 @@ app.get("/api/status", async (req, res) => {
 });
 
 app.post("/api/config", async (req, res) => {
-  const { mode, capital, apiKey, apiSecret, accessToken } = req.body || {};
+  const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
+  if (typeof autoTrading === "boolean") state.config.autoTrading = autoTrading;
   if (capital) state.config.capital = Number(capital) || 15000;
   if (apiKey) state.config.apiKey = String(apiKey).trim();
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
@@ -252,6 +226,7 @@ app.post("/api/config", async (req, res) => {
   res.json({
     ok: true,
     mode: state.config.mode,
+    autoTrading: state.config.autoTrading,
     capital: state.config.capital,
     connected: state.s.connected,
     niftySpot: state.s.niftySpot,
@@ -265,12 +240,8 @@ app.post("/api/kite/session", async (req, res) => {
   const kSecret = (apiSecret || state.config.apiSecret || "").trim();
   const rToken = String(requestToken || "").trim();
 
-  if (!KiteConnect) {
-    return res.status(500).json({ error: "kiteconnect package not installed on server" });
-  }
-  if (!kKey || !kSecret || !rToken) {
-    return res.status(400).json({ error: "apiKey, apiSecret and requestToken are required" });
-  }
+  if (!KiteConnect) return res.status(500).json({ error: "kiteconnect package not installed" });
+  if (!kKey || !kSecret || !rToken) return res.status(400).json({ error: "apiKey, apiSecret and requestToken required" });
 
   try {
     const kc = new KiteConnect({ api_key: kKey });
@@ -291,7 +262,7 @@ app.post("/api/kite/session", async (req, res) => {
   }
 });
 
-app.post("/api/trigger-sniper", (req, res) => {
+app.post("/api/trigger-sniper", async (req, res) => {
   if (state.s.activeTrade) {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
@@ -301,11 +272,43 @@ app.post("/api/trigger-sniper", (req, res) => {
   const lotPlan = getLotPlan(state.config.capital);
   const entryPrice = 120.0;
 
+  let orderId = null;
+  let isRealOrder = false;
+
+  if (state.config.mode === "LIVE") {
+    if (!state.config.accessToken) {
+      return res.status(400).json({ error: "LIVE mode ke liye Access Token zaroori hai" });
+    }
+    const kc = createKcClient();
+    if (!kc) {
+      return res.status(500).json({ error: "Kite client initialize nahi hua" });
+    }
+    try {
+      // Note: Asli NFO contract tradingsymbol aapke active weekly expiry ke hisaab se pass hota hai
+      const liveResp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: `${dir}_CONTRACT_${atm}`,
+        transaction_type: "BUY",
+        quantity: lotPlan.qty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      orderId = (liveResp && liveResp.order_id) || `KITE-${Date.now()}`;
+      isRealOrder = true;
+    } catch (err) {
+      return res.status(400).json({
+        error: `Real Kite Order Failed: ${(err && err.message) || "Broker rejected order"}`
+      });
+    }
+  }
+
   state.s.activeTrade = {
     side: dir,
     symbol: `NIFTY ${atm} ${dir}`,
     strike: atm,
     mode: state.config.mode,
+    isRealOrder,
+    orderId,
     lots: lotPlan.finalLots,
     qty: lotPlan.qty,
     entryPrice,
@@ -314,21 +317,41 @@ app.post("/api/trigger-sniper", (req, res) => {
     target: +(entryPrice + 40).toFixed(2),
     unrealizedPnl: 0
   };
-  state.s.signalStatus = `${dir} ACTIVE`;
-  state.s.alerts.unshift({
-    id: Date.now(),
-    kind: "info",
-    title: `${dir} Trade Opened`,
-    msg: `${state.s.activeTrade.symbol} bought in ${state.config.mode} mode (${lotPlan.qty} Qty)`
-  });
-  res.json({ ok: true, activeTrade: state.s.activeTrade });
+  state.s.signalStatus = isRealOrder ? `REAL ${dir} #${orderId}` : `PAPER ${dir} ACTIVE`;
+  state.s.lastOrderInfo = isRealOrder
+    ? `REAL KITE ORDER PLACED (ID: ${orderId}) — ${state.s.activeTrade.symbol} (${lotPlan.qty} Qty)`
+    : `PAPER TRADE OPENED — ${state.s.activeTrade.symbol} (${lotPlan.qty} Qty)`;
+
+  res.json({ ok: true, isRealOrder, orderId, activeTrade: state.s.activeTrade });
 });
 
-app.post("/api/manual-exit", (req, res) => {
+app.post("/api/manual-exit", async (req, res) => {
   const t = state.s.activeTrade;
-  if (!t) {
-    return res.status(400).json({ error: "No active trade open" });
+  if (!t) return res.status(400).json({ error: "No active trade open" });
+
+  let exitOrderId = null;
+  if (t.isRealOrder && state.config.mode === "LIVE") {
+    const kc = createKcClient();
+    if (!kc || !state.config.accessToken) {
+      return res.status(400).json({ error: "Real exit ke liye Kite session active hona chahiye" });
+    }
+    try {
+      const exitResp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: `${t.side}_CONTRACT_${t.strike}`,
+        transaction_type: "SELL",
+        quantity: t.qty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      exitOrderId = (exitResp && exitResp.order_id) || `EXIT-${Date.now()}`;
+    } catch (err) {
+      return res.status(400).json({
+        error: `Real Kite Exit Failed: ${(err && err.message) || "Broker error"}`
+      });
+    }
   }
+
   const now = new Date();
   const ist = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
   const yyyy = ist.getFullYear();
@@ -341,23 +364,20 @@ app.post("/api/manual-exit", (req, res) => {
     date: `${yyyy}-${mm}-${dd}`,
     time: ist.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
     symbol: t.symbol,
+    mode: t.mode || "PAPER",
+    isRealOrder: Boolean(t.isRealOrder),
+    orderId: exitOrderId || t.orderId || null,
     lots: t.lots,
     qty: t.qty,
     entryPrice: t.entryPrice,
     exitPrice: t.ltp,
-    reason: "Manual Square-Off",
+    reason: t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off",
     netPnl: Number(t.unrealizedPnl || 0)
   };
 
   state.s.tradeHistory.unshift(closedRow);
   state.s.activeTrade = null;
   state.s.signalStatus = "WAIT";
-  state.s.alerts.unshift({
-    id: Date.now() + 1,
-    kind: closedRow.netPnl >= 0 ? "info" : "danger",
-    title: `Exited ${t.symbol}`,
-    msg: `Closed at ₹${t.ltp} with P&L ₹${closedRow.netPnl}`
-  });
 
   res.json({ ok: true, closedTrade: closedRow });
 });
@@ -365,22 +385,12 @@ app.post("/api/manual-exit", (req, res) => {
 app.get("/api/multibaggers", (req, res) => {
   res.json({
     ok: true,
-    aiDeepAnalysis: {
-      completedAt: new Date().toLocaleTimeString("en-IN"),
-      verdict: "AI + HISTORICAL DEEP ANALYSIS COMPLETED",
-      steps: [
-        "1. Historical Growth Audit: 5-yr revenue & earnings compounding verified.",
-        "2. Balance Sheet Check: Low debt & healthy return ratios screened.",
-        "3. Sector Catalysts: Defence, Power Grid & Industrial themes evaluated."
-      ],
-      riskNote: "Market risks apply; size positions responsibly."
-    },
     stocks: [
-      { name: "HAL", sector: "Defence", driver: "Order book & indigenisation", tag: "STRONG BUY" },
-      { name: "BEL", sector: "Defence", driver: "Electronics & radar demand", tag: "STRONG BUY" },
-      { name: "CG Power", sector: "Power & Industrial", driver: "Grid & transformer capex", tag: "STRONG BUY" },
-      { name: "GE Vernova T&D", sector: "Power Transmission", driver: "High-voltage grid expansion", tag: "MULTIBAGGER" },
-      { name: "ACE", sector: "Infra & Cranes", driver: "Construction & lifting demand", tag: "MULTIBAGGER" }
+      { name: "HAL", sector: "Defence", price: 4480, driver: "Order book & indigenisation", tag: "STRONG BUY" },
+      { name: "BEL", sector: "Defence", price: 318, driver: "Radar & defence electronics", tag: "STRONG BUY" },
+      { name: "CG Power", sector: "Power & Grid", price: 742, driver: "Transformers & grid capex", tag: "STRONG BUY" },
+      { name: "GE Vernova T&D", sector: "Transmission", price: 1865, driver: "HV grid expansion", tag: "MULTIBAGGER" },
+      { name: "ACE", sector: "Infra & Cranes", price: 1410, driver: "Cranes & infra demand", tag: "MULTIBAGGER" }
     ]
   });
 });

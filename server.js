@@ -26,15 +26,29 @@ const state = {
   s: {
     connected: false,
     lastQuoteError: null,
-    lastOrderInfo: null,
     lastUpdatedAt: null,
-    niftySpot: 24539.0,
+    niftySpot: 25921.2,
     signalStatus: "WAIT",
+    activeExpiry: null,
+    optionChain: [],
+    bigPlayer: {
+      buildupType: "Long Buildup + Short Covering",
+      pcr: 1.28,
+      smartMoneyBias: "BULLISH",
+      callOiChange: "-9.4L",
+      putOiChange: "+24.1L"
+    },
     activeTrade: null,
     tradeHistory: [],
     alerts: []
   }
 };
+
+let nfoInstrumentsCache = {
+  items: [],
+  fetchedAt: 0
+};
+const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 
 function getLotPlan(capital) {
   const cap = Math.max(15000, Number(capital) || 15000);
@@ -55,27 +69,86 @@ function createKcClient() {
   return kc;
 }
 
+async function getCachedNiftyNfoInstruments(kc) {
+  const now = Date.now();
+  if (nfoInstrumentsCache.items.length > 0 && (now - nfoInstrumentsCache.fetchedAt) < SIX_HOURS_MS) {
+    return nfoInstrumentsCache.items;
+  }
+  const allNfo = await kc.getInstruments("NFO");
+  const niftyOpts = (Array.isArray(allNfo) ? allNfo : []).filter(
+    inst => inst && inst.name === "NIFTY" && (inst.instrument_type === "CE" || inst.instrument_type === "PE") && inst.expiry
+  );
+  nfoInstrumentsCache = {
+    items: niftyOpts,
+    fetchedAt: now
+  };
+  return niftyOpts;
+}
+
+function selectNearestExpiryContracts(instruments, spot) {
+  if (!instruments.length) return { expiryStr: null, byStrike: {} };
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const uniqueExpiries = Array.from(
+    new Set(
+      instruments
+        .map(i => new Date(i.expiry))
+        .filter(d => !Number.isNaN(d.getTime()) && d >= todayStart)
+        .map(d => d.toISOString().slice(0, 10))
+    )
+  ).sort();
+
+  const chosenExpiry = uniqueExpiries[0] || null;
+  if (!chosenExpiry) return { expiryStr: null, byStrike: {} };
+
+  const atm = Math.round(spot / 50) * 50;
+  const minStrike = atm - 150;
+  const maxStrike = atm + 150;
+
+  const filtered = instruments.filter(i => {
+    const expStr = new Date(i.expiry).toISOString().slice(0, 10);
+    const strike = Number(i.strike);
+    return expStr === chosenExpiry && strike >= minStrike && strike <= maxStrike && strike % 50 === 0;
+  });
+
+  const byStrike = {};
+  for (const inst of filtered) {
+    const k = Number(inst.strike);
+    if (!byStrike[k]) byStrike[k] = { strike: k, CE: null, PE: null };
+    if (inst.instrument_type === "CE") byStrike[k].CE = inst;
+    if (inst.instrument_type === "PE") byStrike[k].PE = inst;
+  }
+
+  return { expiryStr: chosenExpiry, byStrike };
+}
+
 function updateActiveTradePnl() {
   const t = state.s.activeTrade;
   if (!t) return;
-  const spot = Number(state.s.niftySpot || 24539);
-  const strikeDiff = t.side === "PE" ? (t.strike - spot) : (spot - t.strike);
-  const nextLtp = Math.max(5, +(t.entryPrice + strikeDiff * 0.45).toFixed(2));
-  t.ltp = nextLtp;
-  const pointsMove = nextLtp - t.entryPrice;
+  const row = state.s.optionChain.find(r => Number(r.strike) === Number(t.strike));
+  const liveLegLtp = row ? (t.side === "PE" ? row.peLtp : row.ceLtp) : null;
+
+  if (typeof liveLegLtp === "number" && liveLegLtp > 0) {
+    t.ltp = Number(liveLegLtp.toFixed(2));
+  } else {
+    const spot = Number(state.s.niftySpot || 25921.2);
+    const strikeDiff = t.side === "PE" ? (t.strike - spot) : (spot - t.strike);
+    t.ltp = Math.max(5, +(t.entryPrice + strikeDiff * 0.45).toFixed(2));
+  }
+
+  const pointsMove = t.ltp - t.entryPrice;
   if (pointsMove >= 25 && t.sl < t.entryPrice) {
     t.sl = t.entryPrice;
   }
   t.unrealizedPnl = Math.round(pointsMove * t.qty);
 }
 
-async function refreshLiveNiftyQuote() {
+async function refreshLiveMarketData() {
   const kc = createKcClient();
   if (!kc) {
     state.s.connected = false;
-    state.s.lastQuoteError = !KiteConnect
-      ? "kiteconnect package missing"
-      : "Kite API key missing";
+    state.s.lastQuoteError = !KiteConnect ? "kiteconnect package missing" : "Kite API key missing";
     return;
   }
   if (!state.config.accessToken) {
@@ -85,31 +158,81 @@ async function refreshLiveNiftyQuote() {
   }
 
   try {
-    let lastPrice = null;
-    try {
-      const quotes = await kc.getQuote(["NSE:NIFTY 50"]);
-      const q = quotes && quotes["NSE:NIFTY 50"];
-      if (q && typeof q.last_price === "number" && q.last_price > 0) {
-        lastPrice = q.last_price;
+    const spotResp = await kc.getQuote(["NSE:NIFTY 50"]);
+    const spotQuote = spotResp && spotResp["NSE:NIFTY 50"];
+    if (!spotQuote || typeof spotQuote.last_price !== "number" || spotQuote.last_price <= 0) {
+      state.s.connected = false;
+      state.s.lastQuoteError = "Empty quote returned for NSE:NIFTY 50";
+      return;
+    }
+
+    state.s.niftySpot = Number(spotQuote.last_price.toFixed(2));
+    state.s.connected = true;
+    state.s.lastQuoteError = null;
+    state.s.lastUpdatedAt = new Date().toISOString();
+
+    const instruments = await getCachedNiftyNfoInstruments(kc);
+    const { expiryStr, byStrike } = selectNearestExpiryContracts(instruments, state.s.niftySpot);
+    state.s.activeExpiry = expiryStr;
+
+    const symbolsToQuote = [];
+    const strikesSorted = Object.keys(byStrike).map(Number).sort((a, b) => a - b);
+    for (const k of strikesSorted) {
+      if (byStrike[k].CE && byStrike[k].CE.tradingsymbol) {
+        symbolsToQuote.push(`NFO:${byStrike[k].CE.tradingsymbol}`);
       }
-    } catch (_) {
-      const ltpData = await kc.getLTP(["NSE:NIFTY 50"]);
-      const item = ltpData && ltpData["NSE:NIFTY 50"];
-      if (item && typeof item.last_price === "number" && item.last_price > 0) {
-        lastPrice = item.last_price;
+      if (byStrike[k].PE && byStrike[k].PE.tradingsymbol) {
+        symbolsToQuote.push(`NFO:${byStrike[k].PE.tradingsymbol}`);
       }
     }
 
-    if (lastPrice !== null) {
-      state.s.niftySpot = Number(lastPrice.toFixed(2));
-      state.s.connected = true;
-      state.s.lastQuoteError = null;
-      state.s.lastUpdatedAt = new Date().toISOString();
-      updateActiveTradePnl();
-    } else {
-      state.s.connected = false;
-      state.s.lastQuoteError = "Empty quote returned for NSE:NIFTY 50";
+    if (symbolsToQuote.length > 0) {
+      const optQuotes = await kc.getQuote(symbolsToQuote);
+      let totalCallOiQty = 0;
+      let totalPutOiQty = 0;
+
+      const chain = strikesSorted.map(k => {
+        const ceInst = byStrike[k].CE;
+        const peInst = byStrike[k].PE;
+        const ceQ = ceInst && optQuotes ? optQuotes[`NFO:${ceInst.tradingsymbol}`] : null;
+        const peQ = peInst && optQuotes ? optQuotes[`NFO:${peInst.tradingsymbol}`] : null;
+
+        const ceLtp = ceQ && typeof ceQ.last_price === "number" ? Number(ceQ.last_price.toFixed(2)) : 0;
+        const peLtp = peQ && typeof peQ.last_price === "number" ? Number(peQ.last_price.toFixed(2)) : 0;
+        const ceOiQty = ceQ && typeof ceQ.oi === "number" ? ceQ.oi : 0;
+        const peOiQty = peQ && typeof peQ.oi === "number" ? peQ.oi : 0;
+
+        totalCallOiQty += ceOiQty;
+        totalPutOiQty += peOiQty;
+
+        const callOiLakhs = +(ceOiQty / 100000).toFixed(2);
+        const putOiLakhs = +(peOiQty / 100000).toFixed(2);
+        const rowPcr = ceOiQty > 0 ? +(peOiQty / ceOiQty).toFixed(2) : 0;
+
+        return {
+          strike: k,
+          ceSymbol: ceInst ? ceInst.tradingsymbol : null,
+          peSymbol: peInst ? peInst.tradingsymbol : null,
+          ceLtp,
+          peLtp,
+          callOiLakhs,
+          putOiLakhs,
+          pcr: rowPcr
+        };
+      });
+
+      state.s.optionChain = chain;
+      const overallPcr = totalCallOiQty > 0 ? +(totalPutOiQty / totalCallOiQty).toFixed(2) : state.s.bigPlayer.pcr;
+      state.s.bigPlayer = {
+        ...state.s.bigPlayer,
+        totalCallOiLakhs: +(totalCallOiQty / 100000).toFixed(1),
+        totalPutOiLakhs: +(totalPutOiQty / 100000).toFixed(1),
+        pcr: overallPcr,
+        smartMoneyBias: overallPcr >= 1.05 ? "BULLISH" : overallPcr <= 0.95 ? "BEARISH" : "NEUTRAL"
+      };
     }
+
+    updateActiveTradePnl();
   } catch (err) {
     state.s.connected = false;
     state.s.lastQuoteError = (err && (err.message || JSON.stringify(err))) || "Quote fetch failed";
@@ -117,7 +240,7 @@ async function refreshLiveNiftyQuote() {
 }
 
 setInterval(() => {
-  refreshLiveNiftyQuote().catch(() => {});
+  refreshLiveMarketData().catch(() => {});
 }, 3000);
 
 function renderOneClickCallbackPage(reqToken, statusText) {
@@ -201,7 +324,7 @@ app.get("/api/kite/callback", (req, res) => {
 });
 
 app.get("/api/status", async (req, res) => {
-  await refreshLiveNiftyQuote();
+  await refreshLiveMarketData();
   res.json({
     ok: true,
     config: {
@@ -222,7 +345,7 @@ app.post("/api/config", async (req, res) => {
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
   if (accessToken) state.config.accessToken = String(accessToken).trim();
 
-  await refreshLiveNiftyQuote();
+  await refreshLiveMarketData();
   res.json({
     ok: true,
     mode: state.config.mode,
@@ -249,7 +372,7 @@ app.post("/api/kite/session", async (req, res) => {
     state.config.apiKey = kKey;
     state.config.apiSecret = kSecret;
     state.config.accessToken = session.access_token;
-    await refreshLiveNiftyQuote();
+    await refreshLiveMarketData();
     res.json({
       ok: true,
       accessToken: session.access_token,
@@ -267,10 +390,16 @@ app.post("/api/trigger-sniper", async (req, res) => {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
-  const spot = Number(state.s.niftySpot || 24539);
+  const spot = Number(state.s.niftySpot || 25921.2);
   const atm = Math.round(spot / 50) * 50;
   const lotPlan = getLotPlan(state.config.capital);
-  const entryPrice = 120.0;
+
+  const chainRow = state.s.optionChain.find(r => Number(r.strike) === atm);
+  const liveLegPrice = chainRow ? (dir === "PE" ? chainRow.peLtp : chainRow.ceLtp) : 0;
+  const entryPrice = liveLegPrice > 0 ? Number(liveLegPrice.toFixed(2)) : 120.0;
+  const tradingSymbol = chainRow && (dir === "PE" ? chainRow.peSymbol : chainRow.ceSymbol)
+    ? (dir === "PE" ? chainRow.peSymbol : chainRow.ceSymbol)
+    : `NIFTY ${atm} ${dir}`;
 
   let orderId = null;
   let isRealOrder = false;
@@ -284,10 +413,9 @@ app.post("/api/trigger-sniper", async (req, res) => {
       return res.status(500).json({ error: "Kite client initialize nahi hua" });
     }
     try {
-      // Note: Asli NFO contract tradingsymbol aapke active weekly expiry ke hisaab se pass hota hai
       const liveResp = await kc.placeOrder("regular", {
         exchange: "NFO",
-        tradingsymbol: `${dir}_CONTRACT_${atm}`,
+        tradingsymbol: tradingSymbol,
         transaction_type: "BUY",
         quantity: lotPlan.qty,
         product: "MIS",
@@ -304,7 +432,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
 
   state.s.activeTrade = {
     side: dir,
-    symbol: `NIFTY ${atm} ${dir}`,
+    symbol: tradingSymbol,
     strike: atm,
     mode: state.config.mode,
     isRealOrder,
@@ -318,10 +446,6 @@ app.post("/api/trigger-sniper", async (req, res) => {
     unrealizedPnl: 0
   };
   state.s.signalStatus = isRealOrder ? `REAL ${dir} #${orderId}` : `PAPER ${dir} ACTIVE`;
-  state.s.lastOrderInfo = isRealOrder
-    ? `REAL KITE ORDER PLACED (ID: ${orderId}) — ${state.s.activeTrade.symbol} (${lotPlan.qty} Qty)`
-    : `PAPER TRADE OPENED — ${state.s.activeTrade.symbol} (${lotPlan.qty} Qty)`;
-
   res.json({ ok: true, isRealOrder, orderId, activeTrade: state.s.activeTrade });
 });
 
@@ -338,7 +462,7 @@ app.post("/api/manual-exit", async (req, res) => {
     try {
       const exitResp = await kc.placeOrder("regular", {
         exchange: "NFO",
-        tradingsymbol: `${t.side}_CONTRACT_${t.strike}`,
+        tradingsymbol: t.symbol,
         transaction_type: "SELL",
         quantity: t.qty,
         product: "MIS",
@@ -360,41 +484,3 @@ app.post("/api/manual-exit", async (req, res) => {
 
   const closedRow = {
     id: Date.now(),
-    timestamp: now.toISOString(),
-    date: `${yyyy}-${mm}-${dd}`,
-    time: ist.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-    symbol: t.symbol,
-    mode: t.mode || "PAPER",
-    isRealOrder: Boolean(t.isRealOrder),
-    orderId: exitOrderId || t.orderId || null,
-    lots: t.lots,
-    qty: t.qty,
-    entryPrice: t.entryPrice,
-    exitPrice: t.ltp,
-    reason: t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off",
-    netPnl: Number(t.unrealizedPnl || 0)
-  };
-
-  state.s.tradeHistory.unshift(closedRow);
-  state.s.activeTrade = null;
-  state.s.signalStatus = "WAIT";
-
-  res.json({ ok: true, closedTrade: closedRow });
-});
-
-app.get("/api/multibaggers", (req, res) => {
-  res.json({
-    ok: true,
-    stocks: [
-      { name: "HAL", sector: "Defence", price: 4480, driver: "Order book & indigenisation", tag: "STRONG BUY" },
-      { name: "BEL", sector: "Defence", price: 318, driver: "Radar & defence electronics", tag: "STRONG BUY" },
-      { name: "CG Power", sector: "Power & Grid", price: 742, driver: "Transformers & grid capex", tag: "STRONG BUY" },
-      { name: "GE Vernova T&D", sector: "Transmission", price: 1865, driver: "HV grid expansion", tag: "MULTIBAGGER" },
-      { name: "ACE", sector: "Infra & Cranes", price: 1410, driver: "Cranes & infra demand", tag: "MULTIBAGGER" }
-    ]
-  });
-});
-
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});

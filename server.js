@@ -19,7 +19,7 @@ const state = {
     mode: "PAPER",
     capital: 15000,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
-    apiSecret: process.env.KITE_API_SECRET || "",
+    apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
     accessToken: process.env.KITE_ACCESS_TOKEN || ""
   },
   s: {
@@ -142,7 +142,7 @@ setInterval(() => {
 }, 3000);
 
 app.get("/", (req, res) => {
-  res.json({ ok: true, service: "Ritesh Patidar Trading Bridge", statusEndpoint: "/api/status" });
+  res.json({ ok: true, service: "Ritesh Patidar Fresh Kite Bridge", statusEndpoint: "/api/status" });
 });
 
 app.get("/api/kite/callback", (req, res) => {

@@ -1,13 +1,14 @@
 {
-  "name": "ritesh-patidar-sniper-bridge",
+  "name": "ritesh-kite-bridge",
   "version": "1.0.0",
+  "description": "Fresh Nifty 50 F&O Kite Bridge for Render",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
-    "express": "^4.19.2",
-    "kiteconnect": "*"
+    "express": "^4.21.2",
+    "kiteconnect": "^4.3.1"
   }
 }

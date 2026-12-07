@@ -484,3 +484,41 @@ app.post("/api/manual-exit", async (req, res) => {
 
   const closedRow = {
     id: Date.now(),
+    timestamp: now.toISOString(),
+    date: `${yyyy}-${mm}-${dd}`,
+    time: ist.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+    symbol: t.symbol,
+    mode: t.mode || "PAPER",
+    isRealOrder: Boolean(t.isRealOrder),
+    orderId: exitOrderId || t.orderId || null,
+    lots: t.lots,
+    qty: t.qty,
+    entryPrice: t.entryPrice,
+    exitPrice: t.ltp,
+    reason: t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off",
+    netPnl: Number(t.unrealizedPnl || 0)
+  };
+
+  state.s.tradeHistory.unshift(closedRow);
+  state.s.activeTrade = null;
+  state.s.signalStatus = "WAIT";
+
+  res.json({ ok: true, closedTrade: closedRow });
+});
+
+app.get("/api/multibaggers", (req, res) => {
+  res.json({
+    ok: true,
+    stocks: [
+      { name: "HAL", sector: "Defence", price: 4480, driver: "Order book & indigenisation", tag: "STRONG BUY" },
+      { name: "BEL", sector: "Defence", price: 318, driver: "Radar & defence electronics", tag: "STRONG BUY" },
+      { name: "CG Power", sector: "Power & Grid", price: 742, driver: "Transformers & grid capex", tag: "STRONG BUY" },
+      { name: "GE Vernova T&D", sector: "Transmission", price: 1865, driver: "HV grid expansion", tag: "MULTIBAGGER" },
+      { name: "ACE", sector: "Infra & Cranes", price: 1410, driver: "Cranes & infra demand", tag: "MULTIBAGGER" }
+    ]
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});

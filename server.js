@@ -111,6 +111,23 @@ setInterval(() => {
   refreshLiveNiftyQuote().catch(() => {});
 }, 3000);
 
+app.get("/api/kite/callback", (req, res) => {
+  const { request_token, status, action } = req.query || {};
+  res.send(`
+    <html>
+      <body style="font-family:sans-serif;background:#06140d;color:#f3f7f4;padding:24px;">
+        <h2>Kite Callback Received</h2>
+        <p>Status: <strong>${status || action || "OK"}</strong></p>
+        <p>Request Token:</p>
+        <code style="display:block;padding:12px;background:#0d2418;border-radius:8px;word-break:break-all;color:#a3e635;">
+          ${request_token || "No request_token found in query"}
+        </code>
+        <p style="margin-top:16px;color:#93b0a0;">Is request_token ko copy karke apne trading terminal ke Kite Setup tab mein paste karein.</p>
+      </body>
+    </html>
+  `);
+});
+
 app.get("/api/status", async (req, res) => {
   await refreshLiveNiftyQuote();
   res.json({

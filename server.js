@@ -89,6 +89,11 @@ const state = {
       usableMargin: 0,
       fetchedAt: null
     },
+    paperWallet: {
+      startingCapital: 15000,
+      currentBalance: 15000,
+      totalChargesPaid: 0
+    },
     bigPlayer: {
       buildupType: "Long Buildup + Short Covering",
       pcr: 1.28,
@@ -116,6 +121,45 @@ let isTradeStepRunning = false;
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 10000;
+
+function calcOptionsCharges(entryPrice, exitPrice, qty, isSellLeg = true) {
+  const q = Math.max(1, Number(qty) || DEFAULT_LOT_SIZE);
+  const buyVal = Math.max(0, Number(entryPrice) || 0) * q;
+  const sellVal = isSellLeg ? Math.max(0, Number(exitPrice) || 0) * q : 0;
+  const turnover = buyVal + sellVal;
+
+  const brokerage = isSellLeg ? 40 : 20;
+  const stt = isSellLeg ? sellVal * 0.0015 : 0;
+  const exchTxn = turnover * 0.0003553;
+  const stampDuty = buyVal * 0.00003;
+  const sebi = turnover * 0.000001;
+  const gst = 0.18 * (brokerage + exchTxn + sebi);
+
+  const totalCharges = Number((brokerage + stt + exchTxn + stampDuty + sebi + gst).toFixed(2));
+  const grossPnl = isSellLeg ? Number((sellVal - buyVal).toFixed(2)) : 0;
+  const netPnl = Number((grossPnl - totalCharges).toFixed(2));
+
+  return {
+    grossPnl,
+    charges: totalCharges,
+    netPnl
+  };
+}
+
+function recalculatePaperWallet() {
+  const startCap = Math.max(15000, Number(state.config.capital || state.s.paperWallet.startingCapital || 15000));
+  const paperTrades = (state.s.tradeHistory || []).filter(t => t && !t.isRealOrder && (t.mode || "PAPER") === "PAPER");
+  const totalCharges = Number(paperTrades.reduce((s, t) => s + Number(t.charges || 0), 0).toFixed(2));
+  const totalNetPnl = Number(paperTrades.reduce((s, t) => s + Number(t.netPnl || 0), 0).toFixed(2));
+  const currentBalance = Number((startCap + totalNetPnl).toFixed(2));
+
+  state.s.paperWallet = {
+    startingCapital: startCap,
+    currentBalance,
+    totalChargesPaid: totalCharges
+  };
+  return state.s.paperWallet;
+}
 
 function getIstParts(dateObj = new Date()) {
   const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
@@ -751,10 +795,6 @@ function selectNearestExpiryContracts(instruments, spot) {
   return { expiryStr: chosenExpiry, byStrike, detectedLotSize };
 }
 
-// Lot-aware partial exit planner for 1, 2, or 3+ lots:
-// - 1 lot: holds through +100/+200 (trailing SL moves up) and full exits at +300 pts
-// - 2 lots: books 1 lot at +100 pts, remaining 1 lot at +200 pts (or earlier via Trail SL)
-// - 3+ lots: books 1 lot at +100 pts, 1 lot at +200 pts, remaining lots at +300 pts (or via Trail SL)
 function getPartialBookLotsForMilestone(t, milestonePts) {
   const ls = Number(t.lotSize || getCurrentLotSize()) || DEFAULT_LOT_SIZE;
   const remainingLots = Math.max(0, Math.floor(Number(t.qty || 0) / ls));
@@ -767,12 +807,11 @@ function getPartialBookLotsForMilestone(t, milestonePts) {
   }
 
   if (initialLots === 2) {
-    if (milestonePts >= 200) return remainingLots; // closes 2nd lot at +200
-    if (milestonePts >= 100 && remainingLots > 1) return 1; // closes 1st lot at +100
+    if (milestonePts >= 200) return remainingLots;
+    if (milestonePts >= 100 && remainingLots > 1) return 1;
     return 0;
   }
 
-  // 3 or more initial lots
   if (milestonePts >= 300) return remainingLots;
   if (milestonePts >= 200 && remainingLots > 1) return 1;
   if (milestonePts >= 100 && remainingLots > 1) return 1;
@@ -807,8 +846,14 @@ async function bookPartialLotsInternal(bookLots, reasonText) {
 
   const now = new Date();
   const ist = getIstParts(now);
-  const ptsMove = Number((t.ltp - t.entryPrice).toFixed(2));
-  const bookedPnl = Math.round(ptsMove * actualCloseQty);
+  const chargeCalc = (!t.isRealOrder && (t.mode || "PAPER") === "PAPER")
+    ? calcOptionsCharges(t.entryPrice, t.ltp, actualCloseQty, true)
+    : {
+        grossPnl: Math.round(Number((t.ltp - t.entryPrice).toFixed(2)) * actualCloseQty),
+        charges: 0,
+        netPnl: Math.round(Number((t.ltp - t.entryPrice).toFixed(2)) * actualCloseQty)
+      };
+
   const remainingQty = Math.max(0, Number(t.qty || 0) - actualCloseQty);
   const remainingLots = Math.max(0, Math.floor(remainingQty / ls));
 
@@ -827,10 +872,13 @@ async function bookPartialLotsInternal(bookLots, reasonText) {
     qty: actualCloseQty,
     entryPrice: t.entryPrice,
     exitPrice: t.ltp,
-    netPnl: bookedPnl
+    grossPnl: chargeCalc.grossPnl,
+    charges: chargeCalc.charges,
+    netPnl: chargeCalc.netPnl
   };
 
   state.s.tradeHistory.unshift(partialRow);
+  recalculatePaperWallet();
 
   if (remainingQty <= 0) {
     state.s.activeTrade = null;
@@ -838,10 +886,11 @@ async function bookPartialLotsInternal(bookLots, reasonText) {
   } else {
     t.qty = remainingQty;
     t.lots = remainingLots;
+    const ptsMove = Number((t.ltp - t.entryPrice).toFixed(2));
     t.unrealizedPnl = Math.round(ptsMove * remainingQty);
   }
 
-  pushAlert("EXIT", `${reasonText}: ${t.symbol} (${actualLots} Lot / ${actualCloseQty} Qty @ ₹${t.ltp}, ${bookedPnl >= 0 ? "+" : ""}₹${bookedPnl})`);
+  pushAlert("EXIT", `${reasonText}: ${t.symbol} (${actualLots} Lot @ ₹${t.ltp}, Net ${chargeCalc.netPnl >= 0 ? "+" : ""}₹${chargeCalc.netPnl} after ₹${chargeCalc.charges} tax/brk)`);
   return partialRow;
 }
 
@@ -867,8 +916,14 @@ async function closeActiveTradeInternal(reasonOverride = null) {
 
   const now = new Date();
   const ist = getIstParts(now);
-  const netPnl = Number(t.unrealizedPnl || 0);
   const finalReason = reasonOverride || t.reason || (t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off");
+  const chargeCalc = (!t.isRealOrder && (t.mode || "PAPER") === "PAPER")
+    ? calcOptionsCharges(t.entryPrice, t.ltp, t.qty, true)
+    : {
+        grossPnl: Number(t.unrealizedPnl || 0),
+        charges: 0,
+        netPnl: Number(t.unrealizedPnl || 0)
+      };
 
   const closedRow = {
     id: Date.now(),
@@ -885,13 +940,16 @@ async function closeActiveTradeInternal(reasonOverride = null) {
     qty: t.qty,
     entryPrice: t.entryPrice,
     exitPrice: t.ltp,
-    netPnl
+    grossPnl: chargeCalc.grossPnl,
+    charges: chargeCalc.charges,
+    netPnl: chargeCalc.netPnl
   };
 
   state.s.tradeHistory.unshift(closedRow);
   state.s.activeTrade = null;
   state.s.signalStatus = "WAIT";
-  pushAlert("EXIT", `Exited ${closedRow.symbol} @ ₹${closedRow.exitPrice} (${netPnl >= 0 ? "+" : ""}₹${netPnl}) · ${finalReason}`);
+  recalculatePaperWallet();
+  pushAlert("EXIT", `Exited ${closedRow.symbol} @ ₹${closedRow.exitPrice} (Net ${chargeCalc.netPnl >= 0 ? "+" : ""}₹${chargeCalc.netPnl}, Tax/Brk ₹${chargeCalc.charges}) · ${finalReason}`);
   return closedRow;
 }
 
@@ -990,6 +1048,7 @@ async function updateActiveTradePnl() {
 }
 
 async function refreshLiveMarketData() {
+  recalculatePaperWallet();
   state.s.newsGuard = evaluateNewsAndEventGuard(state.s.connected);
 
   const kc = createKcClient();
@@ -1185,9 +1244,10 @@ app.get("/api/kite/callback", (req, res) => {
 
 app.get("/api/status", async (req, res) => {
   await refreshLiveMarketData();
+  const pw = recalculatePaperWallet();
   const activeBudget = state.config.mode === "LIVE"
     ? Number(state.s.kiteMargin && state.s.kiteMargin.usableMargin ? state.s.kiteMargin.usableMargin : 0)
-    : Number(state.config.capital || 15000);
+    : Number(pw.currentBalance || 15000);
 
   res.json({
     ok: true,
@@ -1310,11 +1370,15 @@ app.post("/api/config", async (req, res) => {
   if (trailingMode && TRAILING_GAPS[String(trailingMode).toUpperCase()]) {
     state.config.trailingMode = String(trailingMode).toUpperCase();
   }
-  if (capital) state.config.capital = Number(capital) || 15000;
+  if (capital) {
+    state.config.capital = Number(capital) || 15000;
+    state.s.paperWallet.startingCapital = state.config.capital;
+  }
   if (apiKey) state.config.apiKey = String(apiKey).trim();
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
   if (accessToken) state.config.accessToken = String(accessToken).trim();
 
+  recalculatePaperWallet();
   await refreshLiveMarketData();
   res.json({
     ok: true,
@@ -1322,6 +1386,7 @@ app.post("/api/config", async (req, res) => {
     autoTrading: state.config.autoTrading,
     trailingMode: state.config.trailingMode,
     capital: state.config.capital,
+    paperWallet: state.s.paperWallet,
     lotSize: getCurrentLotSize(),
     connected: state.s.connected,
     niftySpot: state.s.niftySpot,
@@ -1385,9 +1450,10 @@ app.post("/api/trigger-sniper", async (req, res) => {
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
   const reason = (req.body && req.body.reason) || `7/7 Sniper ${dir}`;
   const spot = Number(state.s.niftySpot || 25921.2);
+  const pw = recalculatePaperWallet();
   const availableBudget = state.config.mode === "LIVE"
     ? Number(state.s.kiteMargin && state.s.kiteMargin.usableMargin ? state.s.kiteMargin.usableMargin : 0)
-    : Number(state.config.capital || 15000);
+    : Number(pw.currentBalance || state.config.capital || 15000);
 
   const picked = pickBestAffordableStrike(dir, spot, availableBudget, getCurrentLotSize());
   const entryPrice = picked.entryPrice;
@@ -1474,7 +1540,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
     }
   }
 
-  const paperPlan = getLotPlanFromBudget(state.config.capital, activeLotSize);
+  const paperPlan = getLotPlanFromBudget(availableBudget, activeLotSize);
   state.s.activeTrade = {
     side: dir,
     openedDate,
@@ -1503,14 +1569,14 @@ app.post("/api/trigger-sniper", async (req, res) => {
   };
   state.s.signalStatus = `PAPER ${dir} ACTIVE`;
   pushAlert("BUY", `PAPER BUY ${tradingSymbol} @ ₹${entryPrice} (${paperPlan.finalLots} Lot / ${paperPlan.qty} Qty · ${trailingMode} -${trailingGap} gap)`);
-  return res.json({ ok: true, isRealOrder: false, orderId: null, lotSize: activeLotSize, activeTrade: state.s.activeTrade });
+  return res.json({ ok: true, isRealOrder: false, orderId: null, lotSize: activeLotSize, paperWallet: state.s.paperWallet, activeTrade: state.s.activeTrade });
 });
 
 app.post("/api/manual-exit", async (req, res) => {
   if (!state.s.activeTrade) return res.status(400).json({ error: "No active trade open" });
   try {
     const closedRow = await closeActiveTradeInternal(null);
-    return res.json({ ok: true, closedTrade: closedRow });
+    return res.json({ ok: true, closedTrade: closedRow, paperWallet: state.s.paperWallet });
   } catch (err) {
     return res.status(400).json({
       error: `Exit Failed: ${(err && err.message) || "Broker error"}`

@@ -49,7 +49,7 @@ const state = {
   config: {
     mode: "PAPER",
     autoTrading: false,
-    trailingMode: "NORMAL",
+    trailingMode: "AUTO",
     capital: 15000,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
     apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
@@ -121,6 +121,23 @@ let isTradeStepRunning = false;
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 10000;
+
+function resolveAutoTrailingMode() {
+  const ind = state.s.indicators || {};
+  const trends = ind.trends || {};
+  const adx = typeof ind.adx14 === "number" ? ind.adx14 : null;
+  const alignedTrend =
+    (trends.tf5m === "BULLISH" && trends.tf15m === "BULLISH") ||
+    (trends.tf5m === "BEARISH" && trends.tf15m === "BEARISH");
+
+  if (adx !== null && adx >= 30 && alignedTrend) {
+    return { mode: "AGGRESSIVE", gap: TRAILING_GAPS.AGGRESSIVE };
+  }
+  if (adx !== null && adx < 22) {
+    return { mode: "CONSERVATIVE", gap: TRAILING_GAPS.CONSERVATIVE };
+  }
+  return { mode: "NORMAL", gap: TRAILING_GAPS.NORMAL };
+}
 
 function calcOptionsCharges(entryPrice, exitPrice, qty, isSellLeg = true) {
   const q = Math.max(1, Number(qty) || DEFAULT_LOT_SIZE);
@@ -225,11 +242,6 @@ function getTodayRealizedPnl() {
   return state.s.tradeHistory
     .filter(t => t && t.date === dateStr)
     .reduce((sum, t) => sum + Number(t.netPnl || 0), 0);
-}
-
-function getTrailingGapPts(modeName = state.config.trailingMode) {
-  const key = String(modeName || "NORMAL").toUpperCase();
-  return TRAILING_GAPS[key] || TRAILING_GAPS.NORMAL;
 }
 
 function evaluateNewsAndEventGuard(connected) {
@@ -662,7 +674,7 @@ function getCurrentLotSize() {
 function getLotPlanFromBudget(budget, lotSize = getCurrentLotSize()) {
   const amt = Math.max(0, Number(budget) || 0);
   const ls = Math.max(1, Number(lotSize) || DEFAULT_LOT_SIZE);
-  const lots = Math.max(1, Math.floor(amt / PER_LOT_BUDGET_STEP));
+  const lots = Math.max(1, Math.floor(Math.max(PER_LOT_BUDGET_STEP, amt) / PER_LOT_BUDGET_STEP));
   return {
     finalLots: lots,
     lotSize: ls,
@@ -967,6 +979,10 @@ async function updateActiveTradePnl() {
     t.ltp = Math.max(5, +(t.entryPrice + strikeDiff * 0.45).toFixed(2));
   }
 
+  const autoTm = resolveAutoTrailingMode();
+  t.trailingMode = `AUTO (${autoTm.mode})`;
+  t.trailingGap = autoTm.gap;
+
   const entryPx = Number(t.entryPrice);
   const prevPeak = Number(t.peakLtp || entryPx);
   if (t.ltp > prevPeak) {
@@ -977,9 +993,7 @@ async function updateActiveTradePnl() {
   const peakMove = Number((t.peakLtp - entryPx).toFixed(2));
   const initialRiskPts = Number(t.initialRiskPts || 15);
   const baseSl = Number((entryPx - initialRiskPts).toFixed(2));
-  const gapPts = getTrailingGapPts(t.trailingMode || state.config.trailingMode);
-  t.trailingMode = String(t.trailingMode || state.config.trailingMode || "NORMAL").toUpperCase();
-  t.trailingGap = gapPts;
+  const gapPts = Number(t.trailingGap || 15);
 
   let trailedSl = baseSl;
   if (peakMove >= 200) {
@@ -995,7 +1009,7 @@ async function updateActiveTradePnl() {
   const prevSl = Number(t.sl || baseSl);
   if (trailedSl > prevSl) {
     t.sl = trailedSl;
-    pushAlert("TRAIL_SL", `Trail SL shifted to ₹${t.sl} on ${t.symbol} (High ₹${t.peakLtp}, ${t.trailingMode} -${gapPts} gap)`);
+    pushAlert("TRAIL_SL", `Auto Trail SL shifted to ₹${t.sl} on ${t.symbol} (High ₹${t.peakLtp}, ${t.trailingMode} -${gapPts} gap)`);
   }
 
   t.unrealizedPnl = Math.round(pointsMove * t.qty);
@@ -1172,11 +1186,11 @@ function renderOneClickCallbackPage(reqToken, statusText) {
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <title>1-Click Kite Token Generator</title>
       <style>
-        body { font-family: system-ui, sans-serif; background: #06140d; color: #f3f7f4; padding: 20px; }
-        .box { max-width: 520px; margin: 0 auto; background: #0c2217; border: 1px solid #1e4b34; border-radius: 16px; padding: 18px; }
-        button { width: 100%; background: #22c55e; color: #05120c; border: none; border-radius: 12px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; margin-top: 12px; }
-        .code { background: #07160f; padding: 10px; border-radius: 10px; font-family: monospace; font-size: 12px; word-break: break-all; color: #a3e635; margin-top: 8px; }
-        .muted { color: #9ab8a8; font-size: 13px; margin-top: 8px; }
+        body { font-family: system-ui, sans-serif; background: #f3f0ff; color: #1b1534; padding: 20px; }
+        .box { max-width: 520px; margin: 0 auto; background: #ffffff; border: 1px solid #dfd7fa; border-radius: 20px; padding: 18px; box-shadow: 0 12px 28px rgba(92, 66, 184, 0.12); }
+        button { width: 100%; background: linear-gradient(90deg, #6d4aff, #8b5cf6); color: #ffffff; border: none; border-radius: 14px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; margin-top: 12px; }
+        .code { background: #f5f2ff; padding: 10px; border-radius: 12px; font-family: monospace; font-size: 12px; word-break: break-all; color: #5b21b6; margin-top: 8px; }
+        .muted { color: #675f87; font-size: 13px; margin-top: 8px; }
         .out { margin-top: 14px; font-size: 13px; line-height: 1.5; }
       </style>
     </head>
@@ -1195,7 +1209,7 @@ function renderOneClickCallbackPage(reqToken, statusText) {
           const out = document.getElementById("resultBox");
           const btn = document.getElementById("genBtn");
           if (!rt || rt === "Not found in URL") {
-            out.innerHTML = '<span style="color:#f87171;">No request_token found in URL.</span>';
+            out.innerHTML = '<span style="color:#dc2626;">No request_token found in URL.</span>';
             return;
           }
           btn.disabled = true;
@@ -1208,16 +1222,16 @@ function renderOneClickCallbackPage(reqToken, statusText) {
             });
             const data = await res.json();
             if (!res.ok || !data.ok) {
-              out.innerHTML = '<span style="color:#f87171;">Error: ' + (data.error || "Session failed") + '</span>';
+              out.innerHTML = '<span style="color:#dc2626;">Error: ' + (data.error || "Session failed") + '</span>';
             } else {
               out.innerHTML =
-                '<div style="color:#4ade80;font-weight:700;">✅ Daily Access Token Generated & Saved!</div>' +
+                '<div style="color:#16a34a;font-weight:700;">✅ Daily Access Token Generated & Saved!</div>' +
                 '<div class="code">' + data.accessToken + '</div>' +
                 '<div class="muted">Kite Connected: <strong>' + data.connected + '</strong> | Nifty Spot: <strong>' + data.niftySpot + '</strong></div>' +
                 '<div class="muted" style="margin-top:8px;">Ab apne HTML app mein jaakar ↻ tap karein.</div>';
             }
           } catch (e) {
-            out.innerHTML = '<span style="color:#f87171;">Network error: ' + e.message + '</span>';
+            out.innerHTML = '<span style="color:#dc2626;">Network error: ' + e.message + '</span>';
           } finally {
             btn.disabled = false;
             btn.textContent = "⚡ Generate Daily Access Token (1-Click)";
@@ -1245,6 +1259,7 @@ app.get("/api/kite/callback", (req, res) => {
 app.get("/api/status", async (req, res) => {
   await refreshLiveMarketData();
   const pw = recalculatePaperWallet();
+  const autoTm = resolveAutoTrailingMode();
   const activeBudget = state.config.mode === "LIVE"
     ? Number(state.s.kiteMargin && state.s.kiteMargin.usableMargin ? state.s.kiteMargin.usableMargin : 0)
     : Number(pw.currentBalance || 15000);
@@ -1253,6 +1268,9 @@ app.get("/api/status", async (req, res) => {
     ok: true,
     config: {
       ...state.config,
+      trailingMode: "AUTO",
+      resolvedTrailingMode: autoTm.mode,
+      resolvedTrailingGap: autoTm.gap,
       apiSecret: state.config.apiSecret ? "********" : "",
       maxDailySlHits: MAX_DAILY_SL_HITS,
       todaySlHits: getTodaySlHitsCount(),
@@ -1364,12 +1382,10 @@ app.get("/api/multibaggers", async (req, res) => {
 });
 
 app.post("/api/config", async (req, res) => {
-  const { mode, autoTrading, trailingMode, capital, apiKey, apiSecret, accessToken } = req.body || {};
+  const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
   if (typeof autoTrading === "boolean") state.config.autoTrading = autoTrading;
-  if (trailingMode && TRAILING_GAPS[String(trailingMode).toUpperCase()]) {
-    state.config.trailingMode = String(trailingMode).toUpperCase();
-  }
+  state.config.trailingMode = "AUTO";
   if (capital) {
     state.config.capital = Number(capital) || 15000;
     state.s.paperWallet.startingCapital = state.config.capital;
@@ -1380,11 +1396,14 @@ app.post("/api/config", async (req, res) => {
 
   recalculatePaperWallet();
   await refreshLiveMarketData();
+  const autoTm = resolveAutoTrailingMode();
   res.json({
     ok: true,
     mode: state.config.mode,
     autoTrading: state.config.autoTrading,
-    trailingMode: state.config.trailingMode,
+    trailingMode: "AUTO",
+    resolvedTrailingMode: autoTm.mode,
+    resolvedTrailingGap: autoTm.gap,
     capital: state.config.capital,
     paperWallet: state.s.paperWallet,
     lotSize: getCurrentLotSize(),
@@ -1439,10 +1458,9 @@ app.post("/api/trigger-sniper", async (req, res) => {
     });
   }
 
-  const trailingMode = (req.body && req.body.trailingMode && TRAILING_GAPS[String(req.body.trailingMode).toUpperCase()])
-    ? String(req.body.trailingMode).toUpperCase()
-    : state.config.trailingMode;
-  const trailingGap = getTrailingGapPts(trailingMode);
+  const autoTm = resolveAutoTrailingMode();
+  const trailingMode = `AUTO (${autoTm.mode})`;
+  const trailingGap = autoTm.gap;
 
   const todayRealized = getTodayRealizedPnl();
   const initialRiskPts = todayRealized >= 1500 ? 10 : 15;

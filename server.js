@@ -31,7 +31,6 @@ const config = {
   mode: "PAPER",
   autoTrading: false,
   trailingMode: "AUTO",
-  riskPctPerTrade: 4,
   reinvestPct: 50,
   cooldownMinutes: 15,
   maxDailyTrades: 3,
@@ -401,21 +400,17 @@ function resolveAutoTrailing(adx14, tf5m, tf15m) {
   return { mode: "NORMAL", gap: 15 };
 }
 
-function computeSmartLotsForStrike(ltp, lotSize, slGapPts) {
+// Strike-Price Based Smart Lot Sizing (Paper & Real Both)
+function computeSmartLotsForStrike(ltp, lotSize) {
   const ls = Math.max(1, Number(lotSize) || Number(state.lotSize) || DEFAULT_LOT_SIZE);
   const px = Number(ltp || 0);
   const budget = getSizingBudget();
-  const riskPct = clamp(Number(config.riskPctPerTrade) || 4, 1, 15);
-  const riskRupees = Math.max(250, (budget * riskPct) / 100);
-  const slPts = Math.max(5, Number(slGapPts) || 15);
 
-  const riskAllowedLots = Math.max(1, Math.floor(riskRupees / (slPts * ls)));
   if (px <= 0) {
-    return { lots: riskAllowedLots, qty: riskAllowedLots * ls, cost: 0 };
+    return { lots: 1, qty: ls, cost: 0 };
   }
 
-  const marginAllowedLots = Math.max(1, Math.floor(budget / (px * ls)));
-  const lots = Math.max(1, Math.min(riskAllowedLots, marginAllowedLots));
+  const lots = Math.max(1, Math.floor(budget / (px * ls)));
   return { lots, qty: lots * ls, cost: Math.round(px * lots * ls) };
 }
 
@@ -563,7 +558,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
 
     const ev = evaluateServerSetups();
     const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
-    const smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize, autoTm.gap);
+    const smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize);
     const maxAffordableLots = Math.max(1, Math.floor(budget / (picked.ltp * picked.lotSize)));
     const reqLots = Number(preferredLots) > 0 ? Math.max(1, Math.round(Number(preferredLots))) : smart.lots;
     const lots = Math.max(1, Math.min(smart.lots, reqLots, maxAffordableLots));
@@ -760,8 +755,10 @@ async function runMarketTickLoop() {
       return exp === activeExpiry && strikes.includes(Number(i.strike));
     });
 
-    if (expInstruments.length > 0 && Number(expInstruments[0].lot_size) > 0) {
-      state.lotSize = Number(expInstruments[0].lot_size);
+    const latestNiftyInst = expInstruments.find(i => Number(i.lot_size) > 0)
+      || instruments.find(i => i.name === "NIFTY" && Number(i.lot_size) > 0);
+    if (latestNiftyInst && Number(latestNiftyInst.lot_size) > 0) {
+      state.lotSize = Number(latestNiftyInst.lot_size);
     }
 
     const quoteKeys = expInstruments.map(i => `NFO:${i.tradingsymbol}`);
@@ -913,7 +910,6 @@ app.get("/api/status", (_req, res) => {
       mode: config.mode,
       autoTrading: config.autoTrading,
       trailingMode: config.trailingMode,
-      riskPctPerTrade: config.riskPctPerTrade,
       reinvestPct: config.reinvestPct,
       cooldownMinutes: config.cooldownMinutes,
       maxDailyTrades: config.maxDailyTrades,
@@ -934,9 +930,6 @@ app.post("/api/config", (req, res) => {
   if (b.mode === "PAPER" || b.mode === "LIVE") config.mode = b.mode;
   if (typeof b.autoTrading === "boolean") config.autoTrading = b.autoTrading;
   if (typeof b.trailingMode === "string") config.trailingMode = b.trailingMode;
-  if (Number(b.riskPctPerTrade) > 0) {
-    config.riskPctPerTrade = clamp(Number(b.riskPctPerTrade), 1, 15);
-  }
   if (typeof b.reinvestPct === "number") {
     config.reinvestPct = clamp(b.reinvestPct, 0, 100);
   }
@@ -978,12 +971,9 @@ app.post("/api/kite/session", async (req, res) => {
 });
 
 app.post("/api/trigger-sniper", async (req, res) => {
-  const { direction, strike, reason, smartLots, riskPctPerTrade, reinvestPct } = req.body || {};
+  const { direction, strike, reason, smartLots, reinvestPct } = req.body || {};
   if (direction !== "CE" && direction !== "PE") {
     return res.status(400).json({ ok: false, error: "Invalid direction (CE/PE)" });
-  }
-  if (Number(riskPctPerTrade) > 0) {
-    config.riskPctPerTrade = clamp(Number(riskPctPerTrade), 1, 15);
   }
   if (typeof reinvestPct === "number") {
     config.reinvestPct = clamp(reinvestPct, 0, 100);

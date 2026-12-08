@@ -1,6 +1,5 @@
 const express = require("express");
 const cors = require("cors");
-const crypto = require("crypto");
 const { KiteConnect } = require("kiteconnect");
 
 const app = express();
@@ -80,7 +79,6 @@ let marginCache = { fetchedAt: 0 };
 let lastTickChangeAt = 0;
 let prevChainSig = "";
 
-// Anti-Overtrading & Anti-Chase Guards
 let lockedSideAfterExit = null;
 let lastTradeExitTimestamp = 0;
 let isServerAutoOrderBusy = false;
@@ -257,6 +255,13 @@ function classifyTfTrend(candles) {
   return "SIDEWAYS";
 }
 
+function getTodayIstKeyFromDate(d) {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return "";
+  const p = getIstParts(dt);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
 function computeIndicatorsFromCandles(c5m, c15m, c60m) {
   if (!Array.isArray(c5m) || c5m.length < 25) {
     state.indicators = {
@@ -312,13 +317,6 @@ function computeIndicatorsFromCandles(c5m, c15m, c60m) {
     },
     error: null
   };
-}
-
-function getTodayIstKeyFromDate(d) {
-  const dt = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(dt.getTime())) return "";
-  const p = getIstParts(dt);
-  return `${p.year}-${p.month}-${p.day}`;
 }
 
 async function refreshCandlesIfNeeded() {
@@ -429,7 +427,6 @@ function evaluateServerSetups() {
     marketActive
   ].filter(Boolean).length;
 
-  // Unlock post-exit side once 7/7 setup breaks (< 7)
   if (lockedSideAfterExit === "CE" && ceMet < 7) lockedSideAfterExit = null;
   if (lockedSideAfterExit === "PE" && peMet < 7) lockedSideAfterExit = null;
 
@@ -578,7 +575,6 @@ async function closeActiveTradePosition(reason = "Manual Exit") {
   if (state.tradeHistory.length > 100) state.tradeHistory.length = 100;
   state.activeTrade = null;
 
-  // Activate Anti-Chase Cooldown & Post-Exit 7/7 Reset Lock
   lockedSideAfterExit = t.direction === "PE" ? "PE" : "CE";
   lastTradeExitTimestamp = Date.now();
 
@@ -606,14 +602,12 @@ async function manageOpenPosition() {
   const gainPts = Number((t.ltp - t.entryPrice).toFixed(2));
   t.unrealizedPnl = Number((gainPts * t.qty).toFixed(2));
 
-  // Lock cost once +12 pts in profit
   if (!t.costLocked && gainPts >= 12) {
     t.costLocked = true;
     t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 2).toFixed(2)));
     pushAlert("TRAIL_SL", `Cost Locked on ${t.symbol} · SL moved to ₹${t.sl}`);
   }
 
-  // Dynamic Trailing Stop-Loss from Peak LTP
   if (t.peakLtp > t.entryPrice + 10) {
     const trailed = Number((t.peakLtp - Number(t.trailingGap || 15)).toFixed(2));
     if (trailed > Number(t.sl)) {
@@ -621,7 +615,6 @@ async function manageOpenPosition() {
     }
   }
 
-  // Exit if SL / Trail SL hit
   if (t.ltp <= Number(t.sl)) {
     const isProfitTrail = Number(t.sl) >= Number(t.entryPrice);
     await closeActiveTradePosition(isProfitTrail ? "Trail SL Profit Lock Hit" : "SL Hit");
@@ -727,7 +720,6 @@ async function runMarketTickLoop() {
     evaluateNewsAndTimeGuard();
     await manageOpenPosition();
 
-    // Server-side Safe Auto-Trade Execution with Custom Cooldown & Max Trades/Day
     const ev = evaluateServerSetups();
     const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
     const maxTradesDay = clamp(Number(config.maxDailyTrades) || 3, 1, 20);
@@ -766,9 +758,37 @@ async function runMarketTickLoop() {
   }
 }
 
-app.get(["/", "/health", "/ping"], (_req, res) => {
-  res.json({ ok: true, service: "Ritesh Patidar Pro Fintech Sniper Server", time: new Date().toISOString() });
-});
+async function handleKiteCallback(req, res) {
+  const requestToken = String(req.query.request_token || "").trim();
+  if (!requestToken) {
+    return res.json({
+      ok: true,
+      service: "Ritesh Patidar Pro Fintech Sniper Server",
+      time: new Date().toISOString()
+    });
+  }
+
+  try {
+    const tempKc = new KiteConnect({ api_key: config.apiKey });
+    const session = await tempKc.generateSession(requestToken, config.apiSecret);
+    config.accessToken = session.access_token;
+    initKiteClient();
+    await runMarketTickLoop();
+    res.send(
+      `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"/></head>` +
+      `<body style="font-family:sans-serif;background:#0e1222;color:#f3f5ff;padding:24px;">` +
+      `<h3 style="color:#38d9a9;">Kite Session Connected Successfully!</h3>` +
+      `<p>Daily access token generated &amp; active. You can return to your Sniper Terminal.</p>` +
+      `<p style="color:#9aa4c7;font-size:13px;">Request Token: <code>${requestToken}</code></p>` +
+      `</body></html>`
+    );
+  } catch (err) {
+    res.status(500).send(`Kite Session Error: ${err.message}`);
+  }
+}
+
+app.get(["/", "/health", "/ping"], handleKiteCallback);
+app.get("/api/kite/callback", handleKiteCallback);
 
 app.get("/api/status", (_req, res) => {
   recomputePaperWallet();
@@ -819,23 +839,6 @@ app.post("/api/config", (req, res) => {
   }
   recomputePaperWallet();
   res.json({ ok: true, config });
-});
-
-app.get("/api/kite/callback", async (req, res) => {
-  const requestToken = String(req.query.request_token || "").trim();
-  if (!requestToken) {
-    return res.status(400).send("Missing request_token in callback");
-  }
-  try {
-    const tempKc = new KiteConnect({ api_key: config.apiKey });
-    const session = await tempKc.generateSession(requestToken, config.apiSecret);
-    config.accessToken = session.access_token;
-    initKiteClient();
-    await runMarketTickLoop();
-    res.send(`<h3>Kite Session Connected Successfully!</h3><p>You can close this tab and return to your Sniper Terminal.</p>`);
-  } catch (err) {
-    res.status(500).send(`Kite Session Error: ${err.message}`);
-  }
 });
 
 app.post("/api/kite/session", async (req, res) => {

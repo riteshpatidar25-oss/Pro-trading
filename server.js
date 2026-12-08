@@ -17,6 +17,7 @@ app.use(express.json());
 const DEFAULT_LOT_SIZE = 75;
 const PER_LOT_BUDGET_STEP = 15000;
 const NIFTY_SPOT_TOKEN = 256265;
+const MAX_DAILY_TRADES = 3;
 
 const HIGH_IMPACT_WINDOWS = [
   { label: "RBI Policy / MPC Window", start: "09:55", end: "10:15" },
@@ -104,6 +105,7 @@ let multiTfCache = {
   c1h: [],
   fetchedAt: 0
 };
+let isSlExitRunning = false;
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 10000;
@@ -139,6 +141,31 @@ function formatIstReadable(dateObj) {
     minute: "2-digit",
     hour12: true
   }).format(d);
+}
+
+function pushAlert(type, message) {
+  const item = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    type,
+    message,
+    at: new Date().toISOString()
+  };
+  state.s.alerts.unshift(item);
+  if (state.s.alerts.length > 25) state.s.alerts.length = 25;
+}
+
+function getTodayTradesCount() {
+  const { dateStr } = getIstParts();
+  const closedToday = state.s.tradeHistory.filter(t => t && t.date === dateStr).length;
+  const openToday = state.s.activeTrade && state.s.activeTrade.openedDate === dateStr ? 1 : 0;
+  return closedToday + openToday;
+}
+
+function getTodayRealizedPnl() {
+  const { dateStr } = getIstParts();
+  return state.s.tradeHistory
+    .filter(t => t && t.date === dateStr)
+    .reduce((sum, t) => sum + Number(t.netPnl || 0), 0);
 }
 
 function evaluateNewsAndEventGuard(connected) {
@@ -235,7 +262,6 @@ function calcSessionVWAP(candles, todayDateStr) {
     return typicalSum / dayCandles.length;
   }
 
-  // Fallback to recent 20 candles typical average if today's bar has not appeared yet
   const recent = (candles || []).slice(-20).filter(c => Number.isFinite(Number(c.close)));
   if (!recent.length) return null;
   const sum = recent.reduce((acc, c) => acc + ((Number(c.high) + Number(c.low) + Number(c.close)) / 3), 0);
@@ -705,7 +731,57 @@ function selectNearestExpiryContracts(instruments, spot) {
   return { expiryStr: chosenExpiry, byStrike, detectedLotSize };
 }
 
-function updateActiveTradePnl() {
+async function closeActiveTradeInternal(reasonOverride = null) {
+  const t = state.s.activeTrade;
+  if (!t) return null;
+
+  let exitOrderId = null;
+  if (t.isRealOrder && state.config.mode === "LIVE") {
+    const kc = createKcClient();
+    if (kc && state.config.accessToken) {
+      const exitResp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: t.symbol,
+        transaction_type: "SELL",
+        quantity: t.qty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      exitOrderId = (exitResp && exitResp.order_id) || `EXIT-${Date.now()}`;
+    }
+  }
+
+  const now = new Date();
+  const ist = getIstParts(now);
+  const netPnl = Number(t.unrealizedPnl || 0);
+  const finalReason = reasonOverride || t.reason || (t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off");
+
+  const closedRow = {
+    id: Date.now(),
+    timestamp: now.toISOString(),
+    date: ist.dateStr,
+    time: ist.hhmm,
+    symbol: t.symbol,
+    reason: finalReason,
+    mode: t.mode || "PAPER",
+    isRealOrder: Boolean(t.isRealOrder),
+    orderId: exitOrderId || t.orderId || null,
+    lotSize: t.lotSize || getCurrentLotSize(),
+    lots: t.lots,
+    qty: t.qty,
+    entryPrice: t.entryPrice,
+    exitPrice: t.ltp,
+    netPnl
+  };
+
+  state.s.tradeHistory.unshift(closedRow);
+  state.s.activeTrade = null;
+  state.s.signalStatus = "WAIT";
+  pushAlert("EXIT", `Exited ${closedRow.symbol} @ ₹${closedRow.exitPrice} (${netPnl >= 0 ? "+" : ""}₹${netPnl}) · ${finalReason}`);
+  return closedRow;
+}
+
+async function updateActiveTradePnl() {
   const t = state.s.activeTrade;
   if (!t) return;
   const row = state.s.optionChain.find(r => Number(r.strike) === Number(t.strike));
@@ -719,11 +795,47 @@ function updateActiveTradePnl() {
     t.ltp = Math.max(5, +(t.entryPrice + strikeDiff * 0.45).toFixed(2));
   }
 
-  const pointsMove = t.ltp - t.entryPrice;
-  if (pointsMove >= 25 && t.sl < t.entryPrice) {
-    t.sl = t.entryPrice;
+  const pointsMove = Number((t.ltp - t.entryPrice).toFixed(2));
+  const initialRiskPts = Number(t.initialRiskPts || 15);
+  const baseSl = Number((t.entryPrice - initialRiskPts).toFixed(2));
+
+  let trailedSl = baseSl;
+  if (pointsMove >= 250) {
+    trailedSl = Number((t.ltp - 25).toFixed(2));
+  } else if (pointsMove >= 200) {
+    trailedSl = Number((t.entryPrice + 170).toFixed(2));
+  } else if (pointsMove >= 150) {
+    trailedSl = Number((t.entryPrice + 125).toFixed(2));
+  } else if (pointsMove >= 100) {
+    trailedSl = Number((t.entryPrice + 80).toFixed(2));
+  } else if (pointsMove >= 75) {
+    trailedSl = Number((t.entryPrice + 55).toFixed(2));
+  } else if (pointsMove >= 50) {
+    trailedSl = Number((t.entryPrice + 30).toFixed(2));
+  } else if (pointsMove >= 35) {
+    trailedSl = Number((t.entryPrice + 15).toFixed(2));
+  } else if (pointsMove >= 25) {
+    trailedSl = Number(t.entryPrice.toFixed(2));
   }
+
+  const prevSl = Number(t.sl || baseSl);
+  if (trailedSl > prevSl) {
+    t.sl = trailedSl;
+    pushAlert("TRAIL_SL", `Trail SL shifted to ₹${t.sl} on ${t.symbol} (+${pointsMove.toFixed(1)} pts)`);
+  }
+
   t.unrealizedPnl = Math.round(pointsMove * t.qty);
+
+  if (!isSlExitRunning && Number(t.ltp) <= Number(t.sl)) {
+    isSlExitRunning = true;
+    try {
+      await closeActiveTradeInternal(t.sl >= t.entryPrice ? "Trail SL Profit Lock Hit" : "Trail SL Hit");
+    } catch (_) {
+      // Keep active trade open if broker exit call fails
+    } finally {
+      isSlExitRunning = false;
+    }
+  }
 }
 
 async function refreshLiveMarketData() {
@@ -828,7 +940,7 @@ async function refreshLiveMarketData() {
       };
     }
 
-    updateActiveTradePnl();
+    await updateActiveTradePnl();
   } catch (err) {
     state.s.connected = false;
     state.s.lastQuoteError = (err && (err.message || JSON.stringify(err))) || "Quote fetch failed";
@@ -931,6 +1043,9 @@ app.get("/api/status", async (req, res) => {
     config: {
       ...state.config,
       apiSecret: state.config.apiSecret ? "********" : "",
+      maxDailyTrades: MAX_DAILY_TRADES,
+      todayTrades: getTodayTradesCount(),
+      todayRealizedPnl: getTodayRealizedPnl(),
       lotPlan: getLotPlanFromBudget(activeBudget, getCurrentLotSize())
     },
     s: state.s
@@ -1096,6 +1211,16 @@ app.post("/api/trigger-sniper", async (req, res) => {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
 
+  const tradesToday = getTodayTradesCount();
+  if (tradesToday >= MAX_DAILY_TRADES) {
+    return res.status(400).json({
+      error: `Aaj ke ${MAX_DAILY_TRADES} trades poore ho chuke hain. Kal fresh setup par trade lein.`
+    });
+  }
+
+  const todayRealized = getTodayRealizedPnl();
+  const initialRiskPts = todayRealized >= 1500 ? 10 : 15;
+
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
   const reason = (req.body && req.body.reason) || `7/7 Sniper ${dir}`;
   const spot = Number(state.s.niftySpot || 25921.2);
@@ -1107,6 +1232,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
   const entryPrice = picked.entryPrice;
   const tradingSymbol = picked.symbol;
   const activeLotSize = picked.lotSize;
+  const { dateStr: openedDate } = getIstParts();
 
   if (state.config.mode === "LIVE") {
     if (!state.config.accessToken) {
@@ -1145,6 +1271,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
 
       state.s.activeTrade = {
         side: dir,
+        openedDate,
         reason,
         symbol: tradingSymbol,
         strike: picked.strike,
@@ -1157,11 +1284,13 @@ app.post("/api/trigger-sniper", async (req, res) => {
         qty: finalQty,
         entryPrice,
         ltp: entryPrice,
-        sl: +(entryPrice - 15).toFixed(2),
-        target: +(entryPrice + 45).toFixed(2),
+        initialRiskPts,
+        sl: +(entryPrice - initialRiskPts).toFixed(2),
+        target: +(entryPrice + 250).toFixed(2),
         unrealizedPnl: 0
       };
       state.s.signalStatus = `REAL ${dir} #${orderId}`;
+      pushAlert("BUY", `REAL BUY ${tradingSymbol} @ ₹${entryPrice} (${finalQty} Qty, SL -${initialRiskPts} pts)`);
       return res.json({
         ok: true,
         isRealOrder: true,
@@ -1180,6 +1309,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
   const paperPlan = getLotPlanFromBudget(state.config.capital, activeLotSize);
   state.s.activeTrade = {
     side: dir,
+    openedDate,
     reason,
     symbol: tradingSymbol,
     strike: picked.strike,
@@ -1191,68 +1321,26 @@ app.post("/api/trigger-sniper", async (req, res) => {
     qty: paperPlan.qty,
     entryPrice,
     ltp: entryPrice,
-    sl: +(entryPrice - 15).toFixed(2),
-    target: +(entryPrice + 45).toFixed(2),
+    initialRiskPts,
+    sl: +(entryPrice - initialRiskPts).toFixed(2),
+    target: +(entryPrice + 250).toFixed(2),
     unrealizedPnl: 0
   };
   state.s.signalStatus = `PAPER ${dir} ACTIVE`;
+  pushAlert("BUY", `PAPER BUY ${tradingSymbol} @ ₹${entryPrice} (${paperPlan.qty} Qty, SL -${initialRiskPts} pts)`);
   return res.json({ ok: true, isRealOrder: false, orderId: null, lotSize: activeLotSize, activeTrade: state.s.activeTrade });
 });
 
 app.post("/api/manual-exit", async (req, res) => {
-  const t = state.s.activeTrade;
-  if (!t) return res.status(400).json({ error: "No active trade open" });
-
-  let exitOrderId = null;
-  if (t.isRealOrder && state.config.mode === "LIVE") {
-    const kc = createKcClient();
-    if (!kc || !state.config.accessToken) {
-      return res.status(400).json({ error: "Real exit ke liye Kite session active hona chahiye" });
-    }
-    try {
-      const exitResp = await kc.placeOrder("regular", {
-        exchange: "NFO",
-        tradingsymbol: t.symbol,
-        transaction_type: "SELL",
-        quantity: t.qty,
-        product: "MIS",
-        order_type: "MARKET"
-      });
-      exitOrderId = (exitResp && exitResp.order_id) || `EXIT-${Date.now()}`;
-    } catch (err) {
-      return res.status(400).json({
-        error: `Real Kite Exit Failed: ${(err && err.message) || "Broker error"}`
-      });
-    }
+  if (!state.s.activeTrade) return res.status(400).json({ error: "No active trade open" });
+  try {
+    const closedRow = await closeActiveTradeInternal(null);
+    return res.json({ ok: true, closedTrade: closedRow });
+  } catch (err) {
+    return res.status(400).json({
+      error: `Exit Failed: ${(err && err.message) || "Broker error"}`
+    });
   }
-
-  const now = new Date();
-  const ist = getIstParts(now);
-  const netPnl = Number(t.unrealizedPnl || 0);
-
-  const closedRow = {
-    id: Date.now(),
-    timestamp: now.toISOString(),
-    date: ist.dateStr,
-    time: ist.hhmm,
-    symbol: t.symbol,
-    reason: t.reason || (t.isRealOrder ? "Real Kite Square-Off" : "Paper Square-Off"),
-    mode: t.mode || "PAPER",
-    isRealOrder: Boolean(t.isRealOrder),
-    orderId: exitOrderId || t.orderId || null,
-    lotSize: t.lotSize || getCurrentLotSize(),
-    lots: t.lots,
-    qty: t.qty,
-    entryPrice: t.entryPrice,
-    exitPrice: t.ltp,
-    netPnl
-  };
-
-  state.s.tradeHistory.unshift(closedRow);
-  state.s.activeTrade = null;
-  state.s.signalStatus = "WAIT";
-
-  return res.json({ ok: true, closedTrade: closedRow });
 });
 
 app.listen(PORT, () => {

@@ -412,7 +412,6 @@ function resolveAutoTrailing(adx14, tf5m, tf15m) {
   return { mode: "NORMAL", gap: 15 };
 }
 
-// Strike-Price Based Lot Sizing from Max Wallet / Trade (%)
 function computeSmartLotsForStrike(ltp, lotSize) {
   const ls = Math.max(1, Number(lotSize) || Number(state.lotSize) || DEFAULT_LOT_SIZE);
   const px = Number(ltp || 0);
@@ -438,6 +437,15 @@ function evaluateServerSetups() {
   const guardSafe = Boolean(state.newsGuard && state.newsGuard.safe) && !config.manualEventBlock;
   const marketActive = state.connected && (Date.now() - lastTickChangeAt <= 30000);
 
+  const atm = Math.round(state.niftySpot / 50) * 50;
+  const atmRow = (state.optionChain || []).find(r => Number(r.strike) === atm) || null;
+  const ceReady = Boolean(state.connected && atmRow && Number(atmRow.ceLtp || 0) > 0);
+  const peReady = Boolean(state.connected && atmRow && Number(atmRow.peLtp || 0) > 0);
+
+  const tf5m = trends.tf5m || "NO DATA";
+  const tf15m = trends.tf15m || "NO DATA";
+  const tfConflict = (tf5m === "BULLISH" && tf15m === "BEARISH") || (tf5m === "BEARISH" && tf15m === "BULLISH");
+
   const ceMet = [
     emaSpread !== null && emaSpread >= 8,
     orbPts !== null && orbPts >= 20,
@@ -445,7 +453,8 @@ function evaluateServerSetups() {
     vwapDiff !== null && vwapDiff >= 10,
     pcr !== null && pcr >= 1.05,
     guardSafe,
-    marketActive
+    marketActive,
+    ceReady && !tfConflict
   ].filter(Boolean).length;
 
   const peMet = [
@@ -455,14 +464,14 @@ function evaluateServerSetups() {
     vwapDiff !== null && vwapDiff <= -10,
     pcr !== null && pcr <= 0.95,
     guardSafe,
-    marketActive
+    marketActive,
+    peReady && !tfConflict
   ].filter(Boolean).length;
 
-  if (lockedSideAfterExit === "CE" && ceMet < 7) lockedSideAfterExit = null;
-  if (lockedSideAfterExit === "PE" && peMet < 7) lockedSideAfterExit = null;
+  const totalSteps = 8;
+  if (lockedSideAfterExit === "CE" && ceMet < totalSteps) lockedSideAfterExit = null;
+  if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
 
-  const tf5m = trends.tf5m || "NO DATA";
-  const tf15m = trends.tf15m || "NO DATA";
   let choppyReasons = 0;
   if (adx14 === null || adx14 < 24) choppyReasons++;
   if (emaSpread === null || Math.abs(emaSpread) < 10) choppyReasons++;
@@ -471,6 +480,8 @@ function evaluateServerSetups() {
   if (tf5m === "SIDEWAYS" || tf15m === "SIDEWAYS") choppyReasons++;
 
   return {
+    totalSteps,
+    tfConflict,
     marketActive,
     ceMet,
     peMet,
@@ -506,6 +517,7 @@ async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
         transaction_type: "SELL",
         quantity: qty,
         product: "MIS",
+        validity: "DAY",
         order_type: "MARKET"
       });
       return resp;
@@ -591,6 +603,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
         transaction_type: "BUY",
         quantity: qty,
         product: "MIS",
+        validity: "DAY",
         order_type: "MARKET"
       });
       isRealOrder = true;
@@ -844,6 +857,7 @@ async function runMarketTickLoop() {
     if (
       config.autoTrading &&
       !config.manualEventBlock &&
+      !ev.tfConflict &&
       ev.marketActive &&
       !state.activeTrade &&
       !isServerAutoOrderBusy &&
@@ -852,19 +866,19 @@ async function runMarketTickLoop() {
       !dailyCapHit &&
       !ev.isChoppy
     ) {
-      if (ev.ceMet === 7 && ev.peMet < 7 && lockedSideAfterExit !== "CE") {
+      if (ev.ceMet === ev.totalSteps && ev.peMet < ev.totalSteps && lockedSideAfterExit !== "CE") {
         isServerAutoOrderBusy = true;
         try {
-          await openTradePosition("CE", null, "Server Smart Auto 7/7 CE");
+          await openTradePosition("CE", null, "Server Smart Auto CE");
         } catch (err) {
           pushAlert("EXIT", `Auto CE skipped: ${err.message}`);
         } finally {
           isServerAutoOrderBusy = false;
         }
-      } else if (ev.peMet === 7 && ev.ceMet < 7 && lockedSideAfterExit !== "PE") {
+      } else if (ev.peMet === ev.totalSteps && ev.ceMet < ev.totalSteps && lockedSideAfterExit !== "PE") {
         isServerAutoOrderBusy = true;
         try {
-          await openTradePosition("PE", null, "Server Smart Auto 7/7 PE");
+          await openTradePosition("PE", null, "Server Smart Auto PE");
         } catch (err) {
           pushAlert("EXIT", `Auto PE skipped: ${err.message}`);
         } finally {

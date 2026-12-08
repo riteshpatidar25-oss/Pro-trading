@@ -30,6 +30,7 @@ const WATCHLIST_STOCKS = [
 const config = {
   mode: "PAPER",
   autoTrading: false,
+  manualEventBlock: false,
   trailingMode: "AUTO",
   maxAllocationPct: 25,
   maxLotsPerTrade: 10,
@@ -195,6 +196,10 @@ function initKiteClient() {
 }
 
 function evaluateNewsAndTimeGuard() {
+  if (config.manualEventBlock) {
+    state.newsGuard = { status: "EVENT PAUSED", safe: false, reason: "Manual Event Pause ON by user" };
+    return;
+  }
   if (!state.connected) {
     state.newsGuard = { status: "FEED OFFLINE", safe: false, reason: "Kite session not active" };
     return;
@@ -408,7 +413,6 @@ function resolveAutoTrailing(adx14, tf5m, tf15m) {
   return { mode: "NORMAL", gap: 15 };
 }
 
-// Strike-Price Based Lot Sizing with Safe Wallet Cap & Max Lots Cap
 function computeSmartLotsForStrike(ltp, lotSize) {
   const ls = Math.max(1, Number(lotSize) || Number(state.lotSize) || DEFAULT_LOT_SIZE);
   const px = Number(ltp || 0);
@@ -433,7 +437,7 @@ function evaluateServerSetups() {
   const adx14 = hasReal && typeof ind.adx14 === "number" ? ind.adx14 : null;
   const orbPts = hasReal && typeof ind.orbPts === "number" ? ind.orbPts : null;
   const pcr = state.connected && typeof state.bigPlayer.pcr === "number" ? state.bigPlayer.pcr : null;
-  const guardSafe = Boolean(state.newsGuard && state.newsGuard.safe);
+  const guardSafe = Boolean(state.newsGuard && state.newsGuard.safe) && !config.manualEventBlock;
   const marketActive = state.connected && (Date.now() - lastTickChangeAt <= 30000);
 
   const ceMet = [
@@ -518,6 +522,9 @@ async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
 }
 
 async function openTradePosition(direction, requestedStrike = null, customReason = "Sniper Entry", preferredLots = null) {
+  if (config.manualEventBlock) {
+    throw new Error("Manual Event Pause is active");
+  }
   if (isPositionActionBusy) {
     throw new Error("Order execution already in progress");
   }
@@ -839,6 +846,7 @@ async function runMarketTickLoop() {
 
     if (
       config.autoTrading &&
+      !config.manualEventBlock &&
       ev.marketActive &&
       !state.activeTrade &&
       !isServerAutoOrderBusy &&
@@ -911,6 +919,7 @@ app.get("/api/kite/callback", handleKiteCallback);
 
 app.get("/api/status", (_req, res) => {
   recomputePaperWallet();
+  evaluateNewsAndTimeGuard();
   const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
   const cooldownRemainingMs = lastTradeExitTimestamp > 0
     ? Math.max(0, (lastTradeExitTimestamp + cooldownMs) - Date.now())
@@ -921,6 +930,7 @@ app.get("/api/status", (_req, res) => {
     config: {
       mode: config.mode,
       autoTrading: config.autoTrading,
+      manualEventBlock: config.manualEventBlock,
       trailingMode: config.trailingMode,
       maxAllocationPct: config.maxAllocationPct,
       maxLotsPerTrade: config.maxLotsPerTrade,
@@ -943,6 +953,7 @@ app.post("/api/config", (req, res) => {
   const b = req.body || {};
   if (b.mode === "PAPER" || b.mode === "LIVE") config.mode = b.mode;
   if (typeof b.autoTrading === "boolean") config.autoTrading = b.autoTrading;
+  if (typeof b.manualEventBlock === "boolean") config.manualEventBlock = b.manualEventBlock;
   if (typeof b.trailingMode === "string") config.trailingMode = b.trailingMode;
   if (Number(b.maxAllocationPct) > 0) {
     config.maxAllocationPct = clamp(Number(b.maxAllocationPct), 5, 80);
@@ -969,6 +980,7 @@ app.post("/api/config", (req, res) => {
     initKiteClient();
   }
   recomputePaperWallet();
+  evaluateNewsAndTimeGuard();
   res.json({ ok: true, config });
 });
 
@@ -1099,14 +1111,19 @@ app.post("/api/backtest", async (req, res) => {
   }
 });
 
-app.get("/api/multibaggers", async (_req, res) => {
+app.get("/api/multibaggers", async (req, res) => {
   if (!kc || !state.connected) {
     return res.status(400).json({ ok: false, error: "Kite session active karein live stock scan ke liye" });
   }
   try {
-    const syms = WATCHLIST_STOCKS.map(s => s.symbol);
+    const customSymRaw = String(req.query.symbol || "").trim().toUpperCase().replace(/^NSE:/, "");
+    const targets = customSymRaw
+      ? [{ name: customSymRaw, symbol: `NSE:${customSymRaw}`, sector: "Custom NSE Search" }]
+      : WATCHLIST_STOCKS;
+
+    const syms = targets.map(s => s.symbol);
     const quotes = await kc.getQuote(syms);
-    const ranked = WATCHLIST_STOCKS.map(item => {
+    const ranked = targets.map(item => {
       const q = quotes[item.symbol] || {};
       const ltp = Number(q.last_price || 0);
       const prevClose = Number(q.ohlc?.close || ltp);
@@ -1123,6 +1140,10 @@ app.get("/api/multibaggers", async (_req, res) => {
     })
       .filter(s => s.price > 0)
       .sort((a, b) => b.abilityScore - a.abilityScore);
+
+    if (!ranked.length && customSymRaw) {
+      return res.status(404).json({ ok: false, error: `NSE symbol "${customSymRaw}" ke liye live quote nahi mila` });
+    }
 
     res.json({ ok: true, scannedAt: formatIstTime(new Date()), stocks: ranked });
   } catch (err) {

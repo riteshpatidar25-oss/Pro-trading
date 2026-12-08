@@ -17,7 +17,6 @@ app.use(express.json());
 const DEFAULT_LOT_SIZE = 75;
 const PER_LOT_BUDGET_STEP = 15000;
 const NIFTY_SPOT_TOKEN = 256265;
-const MAX_DAILY_TRADES = 3;
 
 const HIGH_IMPACT_WINDOWS = [
   { label: "RBI Policy / MPC Window", start: "09:55", end: "10:15" },
@@ -800,20 +799,18 @@ async function updateActiveTradePnl() {
   const baseSl = Number((t.entryPrice - initialRiskPts).toFixed(2));
 
   let trailedSl = baseSl;
-  if (pointsMove >= 250) {
-    trailedSl = Number((t.ltp - 25).toFixed(2));
+  if (pointsMove > 200) {
+    trailedSl = Number((t.ltp - 30).toFixed(2));
   } else if (pointsMove >= 200) {
     trailedSl = Number((t.entryPrice + 170).toFixed(2));
   } else if (pointsMove >= 150) {
-    trailedSl = Number((t.entryPrice + 125).toFixed(2));
+    trailedSl = Number((t.entryPrice + 120).toFixed(2));
   } else if (pointsMove >= 100) {
-    trailedSl = Number((t.entryPrice + 80).toFixed(2));
+    trailedSl = Number((t.entryPrice + 75).toFixed(2));
   } else if (pointsMove >= 75) {
-    trailedSl = Number((t.entryPrice + 55).toFixed(2));
-  } else if (pointsMove >= 50) {
-    trailedSl = Number((t.entryPrice + 30).toFixed(2));
-  } else if (pointsMove >= 35) {
-    trailedSl = Number((t.entryPrice + 15).toFixed(2));
+    trailedSl = Number((t.entryPrice + 50).toFixed(2));
+  } else if (pointsMove >= 45) {
+    trailedSl = Number((t.entryPrice + 25).toFixed(2));
   } else if (pointsMove >= 25) {
     trailedSl = Number(t.entryPrice.toFixed(2));
   }
@@ -1043,7 +1040,6 @@ app.get("/api/status", async (req, res) => {
     config: {
       ...state.config,
       apiSecret: state.config.apiSecret ? "********" : "",
-      maxDailyTrades: MAX_DAILY_TRADES,
       todayTrades: getTodayTradesCount(),
       todayRealizedPnl: getTodayRealizedPnl(),
       lotPlan: getLotPlanFromBudget(activeBudget, getCurrentLotSize())
@@ -1209,13 +1205,6 @@ app.post("/api/kite/session", async (req, res) => {
 app.post("/api/trigger-sniper", async (req, res) => {
   if (state.s.activeTrade) {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
-  }
-
-  const tradesToday = getTodayTradesCount();
-  if (tradesToday >= MAX_DAILY_TRADES) {
-    return res.status(400).json({
-      error: `Aaj ke ${MAX_DAILY_TRADES} trades poore ho chuke hain. Kal fresh setup par trade lein.`
-    });
   }
 
   const todayRealized = getTodayRealizedPnl();

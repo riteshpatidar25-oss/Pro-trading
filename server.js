@@ -31,6 +31,8 @@ const config = {
   mode: "PAPER",
   autoTrading: false,
   trailingMode: "AUTO",
+  maxAllocationPct: 25,
+  maxLotsPerTrade: 10,
   reinvestPct: 50,
   cooldownMinutes: 15,
   maxDailyTrades: 3,
@@ -381,12 +383,18 @@ async function refreshMarginsIfNeeded(force = false) {
   } catch (_) {}
 }
 
-function getSizingBudget() {
+function getSizingPoolBudget() {
   if (config.mode === "LIVE") {
     return Math.max(0, Number(state.kiteMargin.usableMargin || 0));
   }
   recomputePaperWallet();
   return Math.max(0, Number(state.paperWallet.compoundingBudget || state.paperWallet.currentBalance || config.capital || 15000));
+}
+
+function getPerTradeBudgetCap() {
+  const pool = getSizingPoolBudget();
+  const allocRatio = clamp(Number(config.maxAllocationPct) || 25, 5, 80) / 100;
+  return Math.max(0, Math.round(pool * allocRatio));
 }
 
 function resolveAutoTrailing(adx14, tf5m, tf15m) {
@@ -400,17 +408,19 @@ function resolveAutoTrailing(adx14, tf5m, tf15m) {
   return { mode: "NORMAL", gap: 15 };
 }
 
-// Strike-Price Based Smart Lot Sizing (Paper & Real Both)
+// Strike-Price Based Lot Sizing with Safe Wallet Cap & Max Lots Cap
 function computeSmartLotsForStrike(ltp, lotSize) {
   const ls = Math.max(1, Number(lotSize) || Number(state.lotSize) || DEFAULT_LOT_SIZE);
   const px = Number(ltp || 0);
-  const budget = getSizingBudget();
+  const capRupees = getPerTradeBudgetCap();
+  const maxLotsCap = clamp(Math.round(Number(config.maxLotsPerTrade) || 10), 1, 50);
 
   if (px <= 0) {
     return { lots: 1, qty: ls, cost: 0 };
   }
 
-  const lots = Math.max(1, Math.floor(budget / (px * ls)));
+  const rawAffordable = Math.floor(capRupees / (px * ls));
+  const lots = clamp(rawAffordable, 1, maxLotsCap);
   return { lots, qty: lots * ls, cost: Math.round(px * lots * ls) };
 }
 
@@ -527,8 +537,9 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       await refreshMarginsIfNeeded(true);
     }
 
-    const budget = getSizingBudget();
-    if (config.mode === "LIVE" && budget <= 0) {
+    const poolBudget = getSizingPoolBudget();
+    const capBudget = getPerTradeBudgetCap();
+    if (config.mode === "LIVE" && poolBudget <= 0) {
       throw new Error("Insufficient usable margin in Kite account");
     }
 
@@ -546,7 +557,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       const ltp = direction === "PE" ? Number(row.peLtp || 0) : Number(row.ceLtp || 0);
       const sym = direction === "PE" ? row.peSymbol : row.ceSymbol;
       const lotSz = Number(direction === "PE" ? row.peLotSize : row.ceLotSize) || baseLotSize;
-      if (sym && ltp > 0 && ltp * lotSz <= budget) {
+      if (sym && ltp > 0 && ltp * lotSz <= Math.max(capBudget, ltp * lotSz)) {
         picked = { strike: Number(k), symbol: sym, ltp, lotSize: lotSz };
         break;
       }
@@ -559,9 +570,10 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     const ev = evaluateServerSetups();
     const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
     const smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize);
-    const maxAffordableLots = Math.max(1, Math.floor(budget / (picked.ltp * picked.lotSize)));
+    const maxLotsCap = clamp(Math.round(Number(config.maxLotsPerTrade) || 10), 1, 50);
+    const maxMarginLots = Math.max(1, Math.floor(poolBudget / (picked.ltp * picked.lotSize)));
     const reqLots = Number(preferredLots) > 0 ? Math.max(1, Math.round(Number(preferredLots))) : smart.lots;
-    const lots = Math.max(1, Math.min(smart.lots, reqLots, maxAffordableLots));
+    const lots = clamp(Math.min(smart.lots, reqLots, maxMarginLots), 1, maxLotsCap);
     const qty = Math.max(picked.lotSize, lots * picked.lotSize);
 
     let isRealOrder = false;
@@ -910,6 +922,8 @@ app.get("/api/status", (_req, res) => {
       mode: config.mode,
       autoTrading: config.autoTrading,
       trailingMode: config.trailingMode,
+      maxAllocationPct: config.maxAllocationPct,
+      maxLotsPerTrade: config.maxLotsPerTrade,
       reinvestPct: config.reinvestPct,
       cooldownMinutes: config.cooldownMinutes,
       maxDailyTrades: config.maxDailyTrades,
@@ -930,6 +944,12 @@ app.post("/api/config", (req, res) => {
   if (b.mode === "PAPER" || b.mode === "LIVE") config.mode = b.mode;
   if (typeof b.autoTrading === "boolean") config.autoTrading = b.autoTrading;
   if (typeof b.trailingMode === "string") config.trailingMode = b.trailingMode;
+  if (Number(b.maxAllocationPct) > 0) {
+    config.maxAllocationPct = clamp(Number(b.maxAllocationPct), 5, 80);
+  }
+  if (Number(b.maxLotsPerTrade) > 0) {
+    config.maxLotsPerTrade = clamp(Math.round(Number(b.maxLotsPerTrade)), 1, 50);
+  }
   if (typeof b.reinvestPct === "number") {
     config.reinvestPct = clamp(b.reinvestPct, 0, 100);
   }
@@ -971,9 +991,15 @@ app.post("/api/kite/session", async (req, res) => {
 });
 
 app.post("/api/trigger-sniper", async (req, res) => {
-  const { direction, strike, reason, smartLots, reinvestPct } = req.body || {};
+  const { direction, strike, reason, smartLots, maxAllocationPct, maxLotsPerTrade, reinvestPct } = req.body || {};
   if (direction !== "CE" && direction !== "PE") {
     return res.status(400).json({ ok: false, error: "Invalid direction (CE/PE)" });
+  }
+  if (Number(maxAllocationPct) > 0) {
+    config.maxAllocationPct = clamp(Number(maxAllocationPct), 5, 80);
+  }
+  if (Number(maxLotsPerTrade) > 0) {
+    config.maxLotsPerTrade = clamp(Math.round(Number(maxLotsPerTrade)), 1, 50);
   }
   if (typeof reinvestPct === "number") {
     config.reinvestPct = clamp(reinvestPct, 0, 100);

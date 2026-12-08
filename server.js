@@ -10,7 +10,6 @@ const PORT = process.env.PORT || 3000;
 const NIFTY_INDEX_SYMBOL = "NSE:NIFTY 50";
 const NIFTY_INDEX_TOKEN = 256265;
 const DEFAULT_LOT_SIZE = 75;
-const PER_LOT_BUDGET_STEP = 15000;
 const MAX_DAILY_SL_HITS = 2;
 
 const WATCHLIST_STOCKS = [
@@ -32,6 +31,8 @@ const config = {
   mode: "PAPER",
   autoTrading: false,
   trailingMode: "AUTO",
+  riskPctPerTrade: 4,
+  reinvestPct: 50,
   cooldownMinutes: 15,
   maxDailyTrades: 3,
   capital: 15000,
@@ -65,7 +66,7 @@ const state = {
     reason: "Waiting for live Kite connection"
   },
   kiteMargin: { availableCash: 0, netMargin: 0, usableMargin: 0, fetchedAt: null },
-  paperWallet: { startingCapital: 15000, currentBalance: 15000, totalChargesPaid: 0 },
+  paperWallet: { startingCapital: 15000, currentBalance: 15000, compoundingBudget: 15000, totalChargesPaid: 0 },
   bigPlayer: { totalCallOiLakhs: null, totalPutOiLakhs: null, pcr: null, smartMoneyBias: "NEUTRAL" },
   activeTrade: null,
   tradeHistory: [],
@@ -158,9 +159,16 @@ function recomputePaperWallet() {
     totalNet += Number(t.netPnl || 0);
     totalCharges += Number(t.charges || 0);
   }
+  const currentBalance = Number((start + totalNet).toFixed(2));
+  const reinvRatio = clamp(Number(config.reinvestPct ?? 50), 0, 100) / 100;
+  const compoundingBudget = totalNet > 0
+    ? Number((start + totalNet * reinvRatio).toFixed(2))
+    : currentBalance;
+
   state.paperWallet = {
     startingCapital: start,
-    currentBalance: Number((start + totalNet).toFixed(2)),
+    currentBalance,
+    compoundingBudget,
     totalChargesPaid: Number(totalCharges.toFixed(2))
   };
 }
@@ -374,19 +382,12 @@ async function refreshMarginsIfNeeded(force = false) {
   } catch (_) {}
 }
 
-function getActiveBudget() {
+function getSizingBudget() {
   if (config.mode === "LIVE") {
     return Math.max(0, Number(state.kiteMargin.usableMargin || 0));
   }
   recomputePaperWallet();
-  return Math.max(0, Number(state.paperWallet.currentBalance || config.capital || 15000));
-}
-
-function getLotPlan() {
-  const budget = getActiveBudget();
-  const ls = Number(state.lotSize) || DEFAULT_LOT_SIZE;
-  const lots = Math.max(1, Math.floor(Math.max(PER_LOT_BUDGET_STEP, budget) / PER_LOT_BUDGET_STEP));
-  return { budget, lotSize: ls, lots, qty: lots * ls };
+  return Math.max(0, Number(state.paperWallet.compoundingBudget || state.paperWallet.currentBalance || config.capital || 15000));
 }
 
 function resolveAutoTrailing(adx14, tf5m, tf15m) {
@@ -398,6 +399,24 @@ function resolveAutoTrailing(adx14, tf5m, tf15m) {
     return { mode: "CONSERVATIVE", gap: 20 };
   }
   return { mode: "NORMAL", gap: 15 };
+}
+
+function computeSmartLotsForStrike(ltp, lotSize, slGapPts) {
+  const ls = Math.max(1, Number(lotSize) || Number(state.lotSize) || DEFAULT_LOT_SIZE);
+  const px = Number(ltp || 0);
+  const budget = getSizingBudget();
+  const riskPct = clamp(Number(config.riskPctPerTrade) || 4, 1, 15);
+  const riskRupees = Math.max(250, (budget * riskPct) / 100);
+  const slPts = Math.max(5, Number(slGapPts) || 15);
+
+  const riskAllowedLots = Math.max(1, Math.floor(riskRupees / (slPts * ls)));
+  if (px <= 0) {
+    return { lots: riskAllowedLots, qty: riskAllowedLots * ls, cost: 0 };
+  }
+
+  const marginAllowedLots = Math.max(1, Math.floor(budget / (px * ls)));
+  const lots = Math.max(1, Math.min(riskAllowedLots, marginAllowedLots));
+  return { lots, qty: lots * ls, cost: Math.round(px * lots * ls) };
 }
 
 function evaluateServerSetups() {
@@ -493,7 +512,7 @@ async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
   throw lastErr || new Error("Kite SELL order failed after retries");
 }
 
-async function openTradePosition(direction, requestedStrike = null, customReason = "Sniper Entry") {
+async function openTradePosition(direction, requestedStrike = null, customReason = "Sniper Entry", preferredLots = null) {
   if (isPositionActionBusy) {
     throw new Error("Order execution already in progress");
   }
@@ -513,12 +532,13 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       await refreshMarginsIfNeeded(true);
     }
 
-    const atm = Math.round(state.niftySpot / 50) * 50;
-    const plan = getLotPlan();
-    if (config.mode === "LIVE" && plan.budget <= 0) {
+    const budget = getSizingBudget();
+    if (config.mode === "LIVE" && budget <= 0) {
       throw new Error("Insufficient usable margin in Kite account");
     }
 
+    const atm = Math.round(state.niftySpot / 50) * 50;
+    const baseLotSize = Number(state.lotSize) || DEFAULT_LOT_SIZE;
     const chain = state.optionChain || [];
     const candidates = requestedStrike
       ? [Number(requestedStrike), atm, atm - 50, atm + 50, atm - 100, atm + 100]
@@ -530,8 +550,8 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       if (!row) continue;
       const ltp = direction === "PE" ? Number(row.peLtp || 0) : Number(row.ceLtp || 0);
       const sym = direction === "PE" ? row.peSymbol : row.ceSymbol;
-      const lotSz = Number(direction === "PE" ? row.peLotSize : row.ceLotSize) || plan.lotSize;
-      if (sym && ltp > 0 && ltp * lotSz <= plan.budget) {
+      const lotSz = Number(direction === "PE" ? row.peLotSize : row.ceLotSize) || baseLotSize;
+      if (sym && ltp > 0 && ltp * lotSz <= budget) {
         picked = { strike: Number(k), symbol: sym, ltp, lotSize: lotSz };
         break;
       }
@@ -541,14 +561,13 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       throw new Error("No affordable live option strike available in chain");
     }
 
-    const maxAffordableLots = Math.max(1, Math.floor(plan.budget / (picked.ltp * picked.lotSize)));
-    const lots = config.mode === "LIVE"
-      ? Math.min(plan.lots, maxAffordableLots)
-      : maxAffordableLots;
-    const qty = Math.max(picked.lotSize, lots * picked.lotSize);
-
     const ev = evaluateServerSetups();
     const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
+    const smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize, autoTm.gap);
+    const maxAffordableLots = Math.max(1, Math.floor(budget / (picked.ltp * picked.lotSize)));
+    const reqLots = Number(preferredLots) > 0 ? Math.max(1, Math.round(Number(preferredLots))) : smart.lots;
+    const lots = Math.max(1, Math.min(smart.lots, reqLots, maxAffordableLots));
+    const qty = Math.max(picked.lotSize, lots * picked.lotSize);
 
     let isRealOrder = false;
     let orderId = null;
@@ -575,7 +594,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       symbol: picked.symbol,
       direction,
       strike: picked.strike,
-      lots: Math.max(1, Math.round(qty / picked.lotSize)),
+      lots,
       qty,
       entryPrice: actualEntryPrice,
       ltp: actualEntryPrice,
@@ -592,7 +611,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       reason: customReason
     };
 
-    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${qty}Q) @ ₹${actualEntryPrice}`);
+    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${lots}L / ${qty}Q) @ ₹${actualEntryPrice}`);
     return state.activeTrade;
   } finally {
     isPositionActionBusy = false;
@@ -700,9 +719,7 @@ async function manageOpenPosition() {
     const isProfitTrail = Number(t.sl) >= Number(t.entryPrice);
     try {
       await closeActiveTradePosition(isProfitTrail ? "Trail SL Profit Lock Hit" : "SL Hit");
-    } catch (_) {
-      // Position stays tracked in state.activeTrade with exitRetryNeeded = true until retry succeeds
-    }
+    } catch (_) {}
   }
 }
 
@@ -824,7 +841,7 @@ async function runMarketTickLoop() {
       if (ev.ceMet === 7 && ev.peMet < 7 && lockedSideAfterExit !== "CE") {
         isServerAutoOrderBusy = true;
         try {
-          await openTradePosition("CE", null, "Server Safe Auto 7/7 CE");
+          await openTradePosition("CE", null, "Server Smart Auto 7/7 CE");
         } catch (err) {
           pushAlert("EXIT", `Auto CE skipped: ${err.message}`);
         } finally {
@@ -833,7 +850,7 @@ async function runMarketTickLoop() {
       } else if (ev.peMet === 7 && ev.ceMet < 7 && lockedSideAfterExit !== "PE") {
         isServerAutoOrderBusy = true;
         try {
-          await openTradePosition("PE", null, "Server Safe Auto 7/7 PE");
+          await openTradePosition("PE", null, "Server Smart Auto 7/7 PE");
         } catch (err) {
           pushAlert("EXIT", `Auto PE skipped: ${err.message}`);
         } finally {
@@ -896,6 +913,8 @@ app.get("/api/status", (_req, res) => {
       mode: config.mode,
       autoTrading: config.autoTrading,
       trailingMode: config.trailingMode,
+      riskPctPerTrade: config.riskPctPerTrade,
+      reinvestPct: config.reinvestPct,
       cooldownMinutes: config.cooldownMinutes,
       maxDailyTrades: config.maxDailyTrades,
       capital: config.capital
@@ -915,6 +934,12 @@ app.post("/api/config", (req, res) => {
   if (b.mode === "PAPER" || b.mode === "LIVE") config.mode = b.mode;
   if (typeof b.autoTrading === "boolean") config.autoTrading = b.autoTrading;
   if (typeof b.trailingMode === "string") config.trailingMode = b.trailingMode;
+  if (Number(b.riskPctPerTrade) > 0) {
+    config.riskPctPerTrade = clamp(Number(b.riskPctPerTrade), 1, 15);
+  }
+  if (typeof b.reinvestPct === "number") {
+    config.reinvestPct = clamp(b.reinvestPct, 0, 100);
+  }
   if (Number(b.cooldownMinutes) > 0) {
     config.cooldownMinutes = clamp(Math.round(Number(b.cooldownMinutes)), 1, 120);
   }
@@ -953,12 +978,18 @@ app.post("/api/kite/session", async (req, res) => {
 });
 
 app.post("/api/trigger-sniper", async (req, res) => {
-  const { direction, strike, reason } = req.body || {};
+  const { direction, strike, reason, smartLots, riskPctPerTrade, reinvestPct } = req.body || {};
   if (direction !== "CE" && direction !== "PE") {
     return res.status(400).json({ ok: false, error: "Invalid direction (CE/PE)" });
   }
+  if (Number(riskPctPerTrade) > 0) {
+    config.riskPctPerTrade = clamp(Number(riskPctPerTrade), 1, 15);
+  }
+  if (typeof reinvestPct === "number") {
+    config.reinvestPct = clamp(reinvestPct, 0, 100);
+  }
   try {
-    const trade = await openTradePosition(direction, strike, reason || `Fast Buy ${direction}`);
+    const trade = await openTradePosition(direction, strike, reason || `Fast Buy ${direction}`, smartLots);
     res.json({ ok: true, isRealOrder: trade.isRealOrder, orderId: trade.orderId, trade });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });

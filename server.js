@@ -82,9 +82,14 @@ let prevChainSig = "";
 let lockedSideAfterExit = null;
 let lastTradeExitTimestamp = 0;
 let isServerAutoOrderBusy = false;
+let isPositionActionBusy = false;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function getIstParts(dateObj = new Date()) {
@@ -352,13 +357,13 @@ async function getNfoNiftyInstruments() {
   return niftyOpts;
 }
 
-async function refreshMarginsIfNeeded() {
+async function refreshMarginsIfNeeded(force = false) {
   if (!kc) return;
-  if (Date.now() - marginCache.fetchedAt < 30000) return;
+  if (!force && Date.now() - marginCache.fetchedAt < 30000) return;
   try {
     const m = await kc.getMargins("equity");
     const avail = Number(m?.available?.cash || 0);
-    const net = Number(m?.net || avail);
+    const net = Number(m?.net ?? avail);
     state.kiteMargin = {
       availableCash: avail,
       netMargin: net,
@@ -450,7 +455,48 @@ function evaluateServerSetups() {
   };
 }
 
+async function fetchKiteAverageFillPrice(orderId, fallbackPrice) {
+  if (!kc || !orderId) return fallbackPrice;
+  for (let i = 0; i < 3; i++) {
+    await sleep(350);
+    try {
+      const history = await kc.getOrderHistory(orderId);
+      if (Array.isArray(history) && history.length) {
+        const completed = history.find(h => h.status === "COMPLETE" && Number(h.average_price) > 0);
+        if (completed) return Number(completed.average_price);
+      }
+    } catch (_) {}
+  }
+  return fallbackPrice;
+}
+
+async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: symbol,
+        transaction_type: "SELL",
+        quantity: qty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      return resp;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        await sleep(400 * attempt);
+      }
+    }
+  }
+  throw lastErr || new Error("Kite SELL order failed after retries");
+}
+
 async function openTradePosition(direction, requestedStrike = null, customReason = "Sniper Entry") {
+  if (isPositionActionBusy) {
+    throw new Error("Order execution already in progress");
+  }
   if (state.activeTrade) {
     throw new Error("Active position already open");
   }
@@ -458,134 +504,169 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     throw new Error(`Daily limit reached: ${MAX_DAILY_SL_HITS} SL hits today`);
   }
 
-  const atm = Math.round(state.niftySpot / 50) * 50;
-  const plan = getLotPlan();
-  const chain = state.optionChain || [];
-  const candidates = requestedStrike
-    ? [Number(requestedStrike), atm, atm - 50, atm + 50, atm - 100, atm + 100]
-    : [atm, atm - 50, atm + 50, atm - 100, atm + 100];
-
-  let picked = null;
-  for (const k of candidates) {
-    const row = chain.find(r => Number(r.strike) === Number(k));
-    if (!row) continue;
-    const ltp = direction === "PE" ? Number(row.peLtp || 0) : Number(row.ceLtp || 0);
-    const sym = direction === "PE" ? row.peSymbol : row.ceSymbol;
-    const lotSz = Number(direction === "PE" ? row.peLotSize : row.ceLotSize) || plan.lotSize;
-    if (sym && ltp > 0 && ltp * lotSz <= plan.budget) {
-      picked = { strike: Number(k), symbol: sym, ltp, lotSize: lotSz };
-      break;
+  isPositionActionBusy = true;
+  try {
+    if (config.mode === "LIVE") {
+      if (!kc || !state.connected) {
+        throw new Error("Kite session inactive for LIVE order");
+      }
+      await refreshMarginsIfNeeded(true);
     }
-  }
 
-  if (!picked) {
-    throw new Error("No affordable live option strike available in chain");
-  }
-
-  const lots = Math.max(1, Math.floor(plan.budget / (picked.ltp * picked.lotSize)));
-  const qty = lots * picked.lotSize;
-  const ev = evaluateServerSetups();
-  const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
-  const initialSl = Number(Math.max(1, picked.ltp - autoTm.gap).toFixed(2));
-
-  let isRealOrder = false;
-  let orderId = null;
-
-  if (config.mode === "LIVE") {
-    if (!kc || !state.connected) {
-      throw new Error("Kite session inactive for LIVE order");
+    const atm = Math.round(state.niftySpot / 50) * 50;
+    const plan = getLotPlan();
+    if (config.mode === "LIVE" && plan.budget <= 0) {
+      throw new Error("Insufficient usable margin in Kite account");
     }
-    const orderResp = await kc.placeOrder("regular", {
-      exchange: "NFO",
-      tradingsymbol: picked.symbol,
-      transaction_type: "BUY",
-      quantity: qty,
-      product: "MIS",
-      order_type: "MARKET"
-    });
-    isRealOrder = true;
-    orderId = orderResp && orderResp.order_id ? String(orderResp.order_id) : `KITE_${Date.now()}`;
+
+    const chain = state.optionChain || [];
+    const candidates = requestedStrike
+      ? [Number(requestedStrike), atm, atm - 50, atm + 50, atm - 100, atm + 100]
+      : [atm, atm - 50, atm + 50, atm - 100, atm + 100];
+
+    let picked = null;
+    for (const k of candidates) {
+      const row = chain.find(r => Number(r.strike) === Number(k));
+      if (!row) continue;
+      const ltp = direction === "PE" ? Number(row.peLtp || 0) : Number(row.ceLtp || 0);
+      const sym = direction === "PE" ? row.peSymbol : row.ceSymbol;
+      const lotSz = Number(direction === "PE" ? row.peLotSize : row.ceLotSize) || plan.lotSize;
+      if (sym && ltp > 0 && ltp * lotSz <= plan.budget) {
+        picked = { strike: Number(k), symbol: sym, ltp, lotSize: lotSz };
+        break;
+      }
+    }
+
+    if (!picked) {
+      throw new Error("No affordable live option strike available in chain");
+    }
+
+    const maxAffordableLots = Math.max(1, Math.floor(plan.budget / (picked.ltp * picked.lotSize)));
+    const lots = config.mode === "LIVE"
+      ? Math.min(plan.lots, maxAffordableLots)
+      : maxAffordableLots;
+    const qty = Math.max(picked.lotSize, lots * picked.lotSize);
+
+    const ev = evaluateServerSetups();
+    const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
+
+    let isRealOrder = false;
+    let orderId = null;
+    let actualEntryPrice = picked.ltp;
+
+    if (config.mode === "LIVE") {
+      const orderResp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: picked.symbol,
+        transaction_type: "BUY",
+        quantity: qty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      isRealOrder = true;
+      orderId = orderResp && orderResp.order_id ? String(orderResp.order_id) : `KITE_${Date.now()}`;
+      actualEntryPrice = await fetchKiteAverageFillPrice(orderId, picked.ltp);
+      await refreshMarginsIfNeeded(true);
+    }
+
+    const initialSl = Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2));
+
+    state.activeTrade = {
+      symbol: picked.symbol,
+      direction,
+      strike: picked.strike,
+      lots: Math.max(1, Math.round(qty / picked.lotSize)),
+      qty,
+      entryPrice: actualEntryPrice,
+      ltp: actualEntryPrice,
+      peakLtp: actualEntryPrice,
+      sl: initialSl,
+      costLocked: false,
+      trailingMode: `AUTO (${autoTm.mode})`,
+      trailingGap: autoTm.gap,
+      unrealizedPnl: 0,
+      isRealOrder,
+      orderId,
+      exitRetryNeeded: false,
+      openedAt: new Date().toISOString(),
+      reason: customReason
+    };
+
+    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${qty}Q) @ ₹${actualEntryPrice}`);
+    return state.activeTrade;
+  } finally {
+    isPositionActionBusy = false;
   }
-
-  state.activeTrade = {
-    symbol: picked.symbol,
-    direction,
-    strike: picked.strike,
-    lots,
-    qty,
-    entryPrice: picked.ltp,
-    ltp: picked.ltp,
-    peakLtp: picked.ltp,
-    sl: initialSl,
-    costLocked: false,
-    trailingMode: `AUTO (${autoTm.mode})`,
-    trailingGap: autoTm.gap,
-    unrealizedPnl: 0,
-    isRealOrder,
-    orderId,
-    openedAt: new Date().toISOString(),
-    reason: customReason
-  };
-
-  pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${qty}Q) @ ₹${picked.ltp}`);
-  return state.activeTrade;
 }
 
 async function closeActiveTradePosition(reason = "Manual Exit") {
   const t = state.activeTrade;
   if (!t) return null;
-
-  if (t.isRealOrder && kc && state.connected) {
-    try {
-      await kc.placeOrder("regular", {
-        exchange: "NFO",
-        tradingsymbol: t.symbol,
-        transaction_type: "SELL",
-        quantity: t.qty,
-        product: "MIS",
-        order_type: "MARKET"
-      });
-    } catch (err) {
-      throw new Error(`Kite exit order failed: ${err.message}`);
-    }
+  if (isPositionActionBusy) {
+    throw new Error("Position exit already in progress");
   }
 
-  const exitPrice = Number(t.ltp || t.entryPrice);
-  const calc = calcCharges(t.entryPrice, exitPrice, t.qty);
-  const now = new Date();
+  isPositionActionBusy = true;
+  try {
+    let actualExitPrice = Number(t.ltp || t.entryPrice);
 
-  const closed = {
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    time: formatIstTime(now),
-    date: getTodayIstKey(),
-    closedAt: now.toISOString(),
-    reason,
-    symbol: t.symbol,
-    mode: t.isRealOrder ? "LIVE" : "PAPER",
-    isRealOrder: Boolean(t.isRealOrder),
-    qty: t.qty,
-    entryPrice: t.entryPrice,
-    exitPrice,
-    grossPnl: calc.grossPnl,
-    charges: calc.charges,
-    netPnl: calc.netPnl
-  };
+    if (t.isRealOrder) {
+      if (!kc || !state.connected) {
+        t.exitRetryNeeded = true;
+        pushAlert("EXIT", `URGENT: Kite offline while exiting ${t.symbol}. Check Kite app!`);
+        throw new Error("Kite session offline — exit order could not be placed");
+      }
+      try {
+        const sellResp = await placeKiteSellWithRetry(t.symbol, t.qty, 3);
+        const sellId = sellResp && sellResp.order_id ? String(sellResp.order_id) : "";
+        actualExitPrice = await fetchKiteAverageFillPrice(sellId, actualExitPrice);
+        t.exitRetryNeeded = false;
+        await refreshMarginsIfNeeded(true);
+      } catch (err) {
+        t.exitRetryNeeded = true;
+        pushAlert("EXIT", `URGENT: Failed to exit ${t.symbol} after 3 tries: ${err.message}`);
+        throw new Error(`Kite exit order failed after retries: ${err.message}`);
+      }
+    }
 
-  state.tradeHistory.unshift(closed);
-  if (state.tradeHistory.length > 100) state.tradeHistory.length = 100;
-  state.activeTrade = null;
+    const calc = calcCharges(t.entryPrice, actualExitPrice, t.qty);
+    const now = new Date();
 
-  lockedSideAfterExit = t.direction === "PE" ? "PE" : "CE";
-  lastTradeExitTimestamp = Date.now();
+    const closed = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      time: formatIstTime(now),
+      date: getTodayIstKey(),
+      closedAt: now.toISOString(),
+      reason,
+      symbol: t.symbol,
+      mode: t.isRealOrder ? "LIVE" : "PAPER",
+      isRealOrder: Boolean(t.isRealOrder),
+      qty: t.qty,
+      entryPrice: t.entryPrice,
+      exitPrice: actualExitPrice,
+      grossPnl: calc.grossPnl,
+      charges: calc.charges,
+      netPnl: calc.netPnl
+    };
 
-  recomputePaperWallet();
-  pushAlert("EXIT", `EXIT ${closed.symbol} (${reason}) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
-  return closed;
+    state.tradeHistory.unshift(closed);
+    if (state.tradeHistory.length > 100) state.tradeHistory.length = 100;
+    state.activeTrade = null;
+
+    lockedSideAfterExit = t.direction === "PE" ? "PE" : "CE";
+    lastTradeExitTimestamp = Date.now();
+
+    recomputePaperWallet();
+    pushAlert("EXIT", `EXIT ${closed.symbol} (${reason}) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
+    return closed;
+  } finally {
+    isPositionActionBusy = false;
+  }
 }
 
 async function manageOpenPosition() {
   const t = state.activeTrade;
-  if (!t) return;
+  if (!t || isPositionActionBusy) return;
 
   const row = (state.optionChain || []).find(r => r.ceSymbol === t.symbol || r.peSymbol === t.symbol);
   const liveLtp = row
@@ -617,7 +698,11 @@ async function manageOpenPosition() {
 
   if (t.ltp <= Number(t.sl)) {
     const isProfitTrail = Number(t.sl) >= Number(t.entryPrice);
-    await closeActiveTradePosition(isProfitTrail ? "Trail SL Profit Lock Hit" : "SL Hit");
+    try {
+      await closeActiveTradePosition(isProfitTrail ? "Trail SL Profit Lock Hit" : "SL Hit");
+    } catch (_) {
+      // Position stays tracked in state.activeTrade with exitRetryNeeded = true until retry succeeds
+    }
   }
 }
 
@@ -731,6 +816,7 @@ async function runMarketTickLoop() {
       ev.marketActive &&
       !state.activeTrade &&
       !isServerAutoOrderBusy &&
+      !isPositionActionBusy &&
       !cooldownActive &&
       !dailyCapHit &&
       !ev.isChoppy
@@ -739,6 +825,8 @@ async function runMarketTickLoop() {
         isServerAutoOrderBusy = true;
         try {
           await openTradePosition("CE", null, "Server Safe Auto 7/7 CE");
+        } catch (err) {
+          pushAlert("EXIT", `Auto CE skipped: ${err.message}`);
         } finally {
           isServerAutoOrderBusy = false;
         }
@@ -746,14 +834,19 @@ async function runMarketTickLoop() {
         isServerAutoOrderBusy = true;
         try {
           await openTradePosition("PE", null, "Server Safe Auto 7/7 PE");
+        } catch (err) {
+          pushAlert("EXIT", `Auto PE skipped: ${err.message}`);
         } finally {
           isServerAutoOrderBusy = false;
         }
       }
     }
   } catch (err) {
-    state.connected = false;
-    state.lastQuoteError = err && err.message ? err.message : "Quote fetch failed";
+    const msg = err && err.message ? err.message : "Quote fetch failed";
+    if (/token|session|api_key|invalid/i.test(msg)) {
+      state.connected = false;
+    }
+    state.lastQuoteError = msg;
     evaluateNewsAndTimeGuard();
   }
 }

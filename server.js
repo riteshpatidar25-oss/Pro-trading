@@ -16,11 +16,11 @@ app.use(express.json());
 
 const DEFAULT_LOT_SIZE = 75;
 const PER_LOT_BUDGET_STEP = 15000;
+const NIFTY_SPOT_TOKEN = 256265;
 
-// Optional high-impact event windows (IST): { label, start: "HH:MM", end: "HH:MM", dates?: ["YYYY-MM-DD"] }
 const HIGH_IMPACT_WINDOWS = [
   { label: "RBI Policy / MPC Window", start: "09:55", end: "10:15" },
-  { label: "US Macro / Global Volatility Guard", start: "19:00", end: "19:15" }
+  { label: "US Fed / Macro Volatility Guard", start: "19:00", end: "19:15" }
 ];
 
 const state = {
@@ -51,6 +51,11 @@ const state = {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
+      trends: {
+        tf5m: "NO DATA",
+        tf15m: "NO DATA",
+        tf1h: "NO DATA"
+      },
       error: null
     },
     newsGuard: {
@@ -83,10 +88,13 @@ let nfoInstrumentsCache = {
   items: [],
   fetchedAt: 0
 };
-let candleCache = {
-  candles: [],
+let multiTfCache = {
+  c5m: [],
+  c15m: [],
+  c1h: [],
   fetchedAt: 0
 };
+
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 25000;
 
@@ -125,7 +133,6 @@ function evaluateNewsAndEventGuard(connected) {
     }
   }
 
-  // Block entries during first 5 mins of cash open (09:15–09:20) and after regular session (post 15:45)
   if (ist.hhmm >= "09:15" && ist.hhmm < "09:20") {
     return {
       status: "OPENING GUARD",
@@ -165,6 +172,18 @@ function calcEMA(values, period) {
     ema = values[i] * k + ema * (1 - k);
   }
   return ema;
+}
+
+function getCandleTrendLabel(candles) {
+  if (!Array.isArray(candles) || candles.length < 10) return "NO DATA";
+  const closes = candles.map(c => Number(c.close)).filter(n => Number.isFinite(n));
+  const fast = calcEMA(closes, 5);
+  const slow = calcEMA(closes, 13);
+  if (fast === null || slow === null) return "NO DATA";
+  const diff = fast - slow;
+  if (diff > 3) return "BULLISH";
+  if (diff < -3) return "BEARISH";
+  return "SIDEWAYS";
 }
 
 function calcSessionVWAP(candles, todayDateStr) {
@@ -252,17 +271,25 @@ async function computeRealIndicators(kc, spot) {
   const ist = getIstParts();
   const now = Date.now();
 
-  if (candleCache.candles.length > 0 && (now - candleCache.fetchedAt) < CANDLE_CACHE_MS) {
-    // Reuse recent 5m candles
-  } else {
+  if (!(multiTfCache.c5m.length > 0 && (now - multiTfCache.fetchedAt) < CANDLE_CACHE_MS)) {
     try {
-      // NIFTY 50 index instrument_token on Kite is 256265
-      const fromDate = new Date(now - 5 * 24 * 60 * 60 * 1000);
+      const from5m = new Date(now - 5 * 24 * 60 * 60 * 1000);
+      const from15m = new Date(now - 10 * 24 * 60 * 60 * 1000);
+      const from1h = new Date(now - 25 * 24 * 60 * 60 * 1000);
       const toDate = new Date(now);
-      const hist = await kc.getHistoricalData(256265, "5minute", fromDate, toDate, false);
-      if (Array.isArray(hist) && hist.length > 0) {
-        candleCache = { candles: hist, fetchedAt: now };
-      }
+
+      const [h5, h15, h60] = await Promise.all([
+        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "5minute", from5m, toDate, false),
+        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "15minute", from15m, toDate, false),
+        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "60minute", from1h, toDate, false)
+      ]);
+
+      multiTfCache = {
+        c5m: Array.isArray(h5) ? h5 : [],
+        c15m: Array.isArray(h15) ? h15 : [],
+        c1h: Array.isArray(h60) ? h60 : [],
+        fetchedAt: now
+      };
     } catch (err) {
       state.s.indicators = {
         hasRealCandles: false,
@@ -271,14 +298,19 @@ async function computeRealIndicators(kc, spot) {
         vwapDiffPts: null,
         adx14: null,
         orbPts: null,
-        error: (err && err.message) || "Historical 5m fetch failed"
+        trends: {
+          tf5m: "NO DATA",
+          tf15m: "NO DATA",
+          tf1h: "NO DATA"
+        },
+        error: (err && err.message) || "Historical candles fetch failed"
       };
       return;
     }
   }
 
-  const candles = candleCache.candles;
-  if (!candles.length) {
+  const c5m = multiTfCache.c5m;
+  if (!c5m.length) {
     state.s.indicators = {
       hasRealCandles: false,
       source: "NO_CANDLES",
@@ -286,25 +318,30 @@ async function computeRealIndicators(kc, spot) {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
-      error: "No 5m candles returned"
+      trends: {
+        tf5m: "NO DATA",
+        tf15m: "NO DATA",
+        tf1h: "NO DATA"
+      },
+      error: "No candle bars returned"
     };
     return;
   }
 
-  const closes = candles.map(c => Number(c.close)).filter(n => Number.isFinite(n));
-  const ema9 = calcEMA(closes, 9);
-  const ema21 = calcEMA(closes, 21);
+  const closes5m = c5m.map(c => Number(c.close)).filter(n => Number.isFinite(n));
+  const ema9 = calcEMA(closes5m, 9);
+  const ema21 = calcEMA(closes5m, 21);
   const emaSpreadPts = (ema9 !== null && ema21 !== null) ? Number((ema9 - ema21).toFixed(1)) : null;
 
-  const vwap = calcSessionVWAP(candles, ist.dateStr);
+  const vwap = calcSessionVWAP(c5m, ist.dateStr);
   const vwapDiffPts = (vwap !== null && Number.isFinite(spot)) ? Number((spot - vwap).toFixed(1)) : null;
 
-  const adx14 = calcADX14(candles, 14);
+  const adx14 = calcADX14(c5m, 14);
 
-  const todayCandles = candles.filter(c => getIstParts(new Date(c.date)).dateStr === ist.dateStr);
+  const todayCandles = c5m.filter(c => getIstParts(new Date(c.date)).dateStr === ist.dateStr);
   let orbPts = null;
   if (todayCandles.length >= 3) {
-    const openingSlice = todayCandles.slice(0, 3); // First 15 mins (3 x 5m)
+    const openingSlice = todayCandles.slice(0, 3);
     const orbHigh = Math.max(...openingSlice.map(c => Number(c.high)));
     const orbLow = Math.min(...openingSlice.map(c => Number(c.low)));
     if (spot > orbHigh) orbPts = Number((spot - orbHigh).toFixed(1));
@@ -314,11 +351,16 @@ async function computeRealIndicators(kc, spot) {
 
   state.s.indicators = {
     hasRealCandles: emaSpreadPts !== null && adx14 !== null,
-    source: "KITE_5M_CANDLES",
+    source: "KITE_MULTI_TF_CANDLES",
     emaSpreadPts,
     vwapDiffPts,
     adx14,
     orbPts,
+    trends: {
+      tf5m: getCandleTrendLabel(c5m),
+      tf15m: getCandleTrendLabel(multiTfCache.c15m),
+      tf1h: getCandleTrendLabel(multiTfCache.c1h)
+    },
     error: null
   };
 }

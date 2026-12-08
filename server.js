@@ -106,7 +106,7 @@ let multiTfCache = {
 };
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-const CANDLE_CACHE_MS = 20000;
+const CANDLE_CACHE_MS = 10000;
 
 function getIstParts(dateObj = new Date()) {
   const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
@@ -157,11 +157,11 @@ function evaluateNewsAndEventGuard(connected) {
     }
   }
 
-  if (ist.hhmm >= "09:15" && ist.hhmm < "09:20") {
+  if (ist.hhmm >= "09:15" && ist.hhmm < "09:18") {
     return {
       status: "OPENING GUARD",
       safe: false,
-      reason: "First 5-min opening volatility guard active (09:15–09:20 IST)"
+      reason: "Early opening volatility guard (09:15–09:18 IST)"
     };
   }
 
@@ -213,19 +213,33 @@ function getCandleTrendLabel(candles) {
 function calcSessionVWAP(candles, todayDateStr) {
   const dayCandles = (candles || []).filter(c => {
     const d = getIstParts(new Date(c.date));
-    return d.dateStr === todayDateStr && Number(c.volume || 0) > 0;
+    return d.dateStr === todayDateStr && Number.isFinite(Number(c.close));
   });
-  if (!dayCandles.length) return null;
 
-  let cumPV = 0;
-  let cumVol = 0;
-  for (const c of dayCandles) {
-    const typical = (Number(c.high) + Number(c.low) + Number(c.close)) / 3;
-    const vol = Number(c.volume || 0);
-    cumPV += typical * vol;
-    cumVol += vol;
+  if (dayCandles.length > 0) {
+    let cumPV = 0;
+    let cumVol = 0;
+    let typicalSum = 0;
+
+    for (const c of dayCandles) {
+      const typical = (Number(c.high) + Number(c.low) + Number(c.close)) / 3;
+      const vol = Number(c.volume || 0);
+      typicalSum += typical;
+      if (vol > 0) {
+        cumPV += typical * vol;
+        cumVol += vol;
+      }
+    }
+
+    if (cumVol > 0) return cumPV / cumVol;
+    return typicalSum / dayCandles.length;
   }
-  return cumVol > 0 ? cumPV / cumVol : null;
+
+  // Fallback to recent 20 candles typical average if today's bar has not appeared yet
+  const recent = (candles || []).slice(-20).filter(c => Number.isFinite(Number(c.close)));
+  if (!recent.length) return null;
+  const sum = recent.reduce((acc, c) => acc + ((Number(c.high) + Number(c.low) + Number(c.close)) / 3), 0);
+  return sum / recent.length;
 }
 
 function calcADX14(candles, period = 14) {
@@ -363,13 +377,18 @@ async function computeRealIndicators(kc, spot) {
 
   const todayCandles = c5m.filter(c => getIstParts(new Date(c.date)).dateStr === ist.dateStr);
   let orbPts = null;
-  if (todayCandles.length >= 3) {
-    const openingSlice = todayCandles.slice(0, 3);
+  if (todayCandles.length >= 1) {
+    const openingSlice = todayCandles.slice(0, Math.min(3, todayCandles.length));
     const orbHigh = Math.max(...openingSlice.map(c => Number(c.high)));
     const orbLow = Math.min(...openingSlice.map(c => Number(c.low)));
     if (spot > orbHigh) orbPts = Number((spot - orbHigh).toFixed(1));
     else if (spot < orbLow) orbPts = Number((spot - orbLow).toFixed(1));
-    else orbPts = 0;
+    else orbPts = Number((spot - ((orbHigh + orbLow) / 2)).toFixed(1));
+  } else if (c5m.length >= 3) {
+    const last3 = c5m.slice(-3);
+    const rHigh = Math.max(...last3.map(c => Number(c.high)));
+    const rLow = Math.min(...last3.map(c => Number(c.low)));
+    orbPts = Number((spot - ((rHigh + rLow) / 2)).toFixed(1));
   }
 
   state.s.indicators = {

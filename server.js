@@ -23,6 +23,21 @@ const HIGH_IMPACT_WINDOWS = [
   { label: "US Fed / Macro Volatility Guard", start: "19:00", end: "19:15" }
 ];
 
+const WATCHLIST_EQUITIES = [
+  { sym: "HAL", name: "HAL", sector: "Defence" },
+  { sym: "BEL", name: "BEL", sector: "Defence Electronics" },
+  { sym: "CGPOWER", name: "CG Power", sector: "Power & Grid" },
+  { sym: "GVT&D", name: "GE Vernova T&D", sector: "HV Transmission" },
+  { sym: "ACE", name: "Action Construction", sector: "Infra & Cranes" },
+  { sym: "MCX", name: "MCX India", sector: "Exchange & Commodities" },
+  { sym: "CUMMINSIND", name: "Cummins India", sector: "Power & Engines" },
+  { sym: "POLYCAB", name: "Polycab India", sector: "Cables & Wires" },
+  { sym: "HINDALCO", name: "Hindalco Inds", sector: "Metals & Aluminium" },
+  { sym: "TATASTEEL", name: "Tata Steel", sector: "Steel & Metals" },
+  { sym: "WABAG", name: "VA Tech Wabag", sector: "Water Infra" },
+  { sym: "IONEXCHANG", name: "Ion Exchange", sector: "Water & Specialty" }
+];
+
 const state = {
   config: {
     mode: "PAPER",
@@ -928,6 +943,80 @@ app.post("/api/backtest", async (req, res) => {
   }
 });
 
+app.get("/api/multibaggers", async (req, res) => {
+  const kc = createKcClient();
+  if (!kc || !state.config.accessToken) {
+    return res.json({
+      ok: false,
+      error: "Live stock ability scan ke liye Kite session active karein."
+    });
+  }
+
+  try {
+    const instList = WATCHLIST_EQUITIES.map(w => `NSE:${w.sym}`);
+    const quotes = await kc.getQuote(instList);
+
+    const ranked = WATCHLIST_EQUITIES.map(w => {
+      const q = quotes ? quotes[`NSE:${w.sym}`] : null;
+      if (!q || typeof q.last_price !== "number" || q.last_price <= 0) return null;
+
+      const ltp = Number(q.last_price.toFixed(2));
+      const prevClose = q.ohlc && typeof q.ohlc.close === "number" && q.ohlc.close > 0 ? q.ohlc.close : ltp;
+      const openPx = q.ohlc && typeof q.ohlc.open === "number" && q.ohlc.open > 0 ? q.ohlc.open : ltp;
+      const avgPx = typeof q.average_price === "number" && q.average_price > 0 ? q.average_price : ltp;
+      const vol = typeof q.volume === "number" ? q.volume : 0;
+
+      const chgPct = prevClose > 0 ? +(((ltp - prevClose) / prevClose) * 100).toFixed(2) : 0;
+      const aboveVwap = ltp >= avgPx;
+      const aboveOpen = ltp >= openPx;
+
+      let abilityScore = 40;
+      if (chgPct > 0) abilityScore += Math.min(25, Math.round(chgPct * 6));
+      else abilityScore += Math.max(-20, Math.round(chgPct * 4));
+
+      if (aboveVwap) abilityScore += 15;
+      if (aboveOpen) abilityScore += 10;
+      if (vol >= 2000000) abilityScore += 10;
+      else if (vol >= 500000) abilityScore += 5;
+
+      abilityScore = Math.max(5, Math.min(99, abilityScore));
+
+      const driverParts = [];
+      driverParts.push(`${chgPct >= 0 ? "+" : ""}${chgPct}% move`);
+      driverParts.push(aboveVwap ? "Above Avg Price" : "Below Avg Price");
+      driverParts.push(`Vol ${(vol / 100000).toFixed(1)}L`);
+
+      return {
+        symbol: w.sym,
+        name: w.name,
+        sector: w.sector,
+        price: ltp,
+        chgPct,
+        abilityScore,
+        tag: abilityScore >= 75 ? "HIGH ABILITY" : abilityScore >= 55 ? "MOMENTUM" : "WATCH",
+        driver: driverParts.join(" · ")
+      };
+    })
+      .filter(Boolean)
+      .sort((a, b) => b.abilityScore - a.abilityScore);
+
+    if (!ranked.length) {
+      return res.json({ ok: false, error: "Live NSE quote data nahi mila." });
+    }
+
+    return res.json({
+      ok: true,
+      scannedAt: formatIstReadable(new Date()),
+      stocks: ranked
+    });
+  } catch (err) {
+    return res.json({
+      ok: false,
+      error: `Stock scanner error: ${(err && err.message) || "Quote scan failed"}`
+    });
+  }
+});
+
 app.post("/api/config", async (req, res) => {
   const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
@@ -1145,19 +1234,6 @@ app.post("/api/manual-exit", async (req, res) => {
   state.s.signalStatus = "WAIT";
 
   return res.json({ ok: true, closedTrade: closedRow });
-});
-
-app.get("/api/multibaggers", (req, res) => {
-  res.json({
-    ok: true,
-    stocks: [
-      { name: "HAL", sector: "Defence", price: 4480, driver: "Order book & indigenisation", tag: "STRONG BUY" },
-      { name: "BEL", sector: "Defence", price: 318, driver: "Radar & defence electronics", tag: "STRONG BUY" },
-      { name: "CG Power", sector: "Power & Grid", price: 742, driver: "Transformers & grid capex", tag: "STRONG BUY" },
-      { name: "GE Vernova T&D", sector: "Transmission", price: 1865, driver: "HV grid expansion", tag: "MULTIBAGGER" },
-      { name: "ACE", sector: "Infra & Cranes", price: 1410, driver: "Cranes & infra demand", tag: "MULTIBAGGER" }
-    ]
-  });
 });
 
 app.listen(PORT, () => {

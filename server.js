@@ -28,9 +28,6 @@ const state = {
     mode: "PAPER",
     autoTrading: false,
     capital: 15000,
-    dailyLossLimit: 2500,
-    cooldownLosses: 2,
-    cooldownMinutes: 15,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
     apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
     accessToken: process.env.KITE_ACCESS_TOKEN || ""
@@ -63,8 +60,6 @@ const state = {
       safe: false,
       reason: "Awaiting live feed & market schedule check"
     },
-    consecutiveLosses: 0,
-    cooldownUntil: null,
     kiteMargin: {
       availableCash: 0,
       netMargin: 0,
@@ -96,7 +91,7 @@ let multiTfCache = {
 };
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-const CANDLE_CACHE_MS = 25000;
+const CANDLE_CACHE_MS = 20000;
 
 function getIstParts(dateObj = new Date()) {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -298,11 +293,7 @@ async function computeRealIndicators(kc, spot) {
         vwapDiffPts: null,
         adx14: null,
         orbPts: null,
-        trends: {
-          tf5m: "NO DATA",
-          tf15m: "NO DATA",
-          tf1h: "NO DATA"
-        },
+        trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
         error: (err && err.message) || "Historical candles fetch failed"
       };
       return;
@@ -318,11 +309,7 @@ async function computeRealIndicators(kc, spot) {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
-      trends: {
-        tf5m: "NO DATA",
-        tf15m: "NO DATA",
-        tf1h: "NO DATA"
-      },
+      trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
       error: "No candle bars returned"
     };
     return;
@@ -383,11 +370,40 @@ function getLotPlanFromBudget(budget, lotSize = getCurrentLotSize()) {
   };
 }
 
-function getTodayRealizedPnl() {
-  const { dateStr } = getIstParts();
-  return state.s.tradeHistory
-    .filter(row => !row.date || row.date === dateStr)
-    .reduce((sum, row) => sum + Number(row.netPnl || 0), 0);
+function pickBestAffordableStrike(dir, spot, availableBudget, fallbackLotSize) {
+  const atm = Math.round(spot / 50) * 50;
+  const preferredOrder = [atm, atm - 50, atm + 50, atm - 100, atm + 100, atm - 150, atm + 150];
+  const chain = Array.isArray(state.s.optionChain) ? state.s.optionChain : [];
+
+  for (const k of preferredOrder) {
+    const row = chain.find(r => Number(r.strike) === Number(k));
+    if (!row) continue;
+    const ltp = dir === "PE" ? Number(row.peLtp || 0) : Number(row.ceLtp || 0);
+    const sym = dir === "PE" ? row.peSymbol : row.ceSymbol;
+    const ls = Number(dir === "PE" ? row.peLotSize : row.ceLotSize) || fallbackLotSize;
+    if (sym && ltp > 0 && (ltp * ls) <= availableBudget) {
+      return {
+        strike: Number(k),
+        symbol: sym,
+        entryPrice: Number(ltp.toFixed(2)),
+        lotSize: ls
+      };
+    }
+  }
+
+  const atmRow = chain.find(r => Number(r.strike) === Number(atm));
+  const atmLtp = atmRow ? (dir === "PE" ? Number(atmRow.peLtp || 0) : Number(atmRow.ceLtp || 0)) : 0;
+  const atmSym = atmRow && (dir === "PE" ? atmRow.peSymbol : atmRow.ceSymbol)
+    ? (dir === "PE" ? atmRow.peSymbol : atmRow.ceSymbol)
+    : `NIFTY ${atm} ${dir}`;
+  const atmLotSize = Number(atmRow && (dir === "PE" ? atmRow.peLotSize : atmRow.ceLotSize)) || fallbackLotSize;
+
+  return {
+    strike: atm,
+    symbol: atmSym,
+    entryPrice: atmLtp > 0 ? Number(atmLtp.toFixed(2)) : 120.0,
+    lotSize: atmLotSize
+  };
 }
 
 function createKcClient() {
@@ -610,7 +626,7 @@ async function refreshLiveMarketData() {
 
 setInterval(() => {
   refreshLiveMarketData().catch(() => {});
-}, 3000);
+}, 2000);
 
 function renderOneClickCallbackPage(reqToken, statusText) {
   const safeToken = String(reqToken || "").replace(/"/g, "&quot;");
@@ -710,13 +726,10 @@ app.get("/api/status", async (req, res) => {
 });
 
 app.post("/api/config", async (req, res) => {
-  const { mode, autoTrading, capital, dailyLossLimit, cooldownLosses, cooldownMinutes, apiKey, apiSecret, accessToken } = req.body || {};
+  const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
   if (typeof autoTrading === "boolean") state.config.autoTrading = autoTrading;
   if (capital) state.config.capital = Number(capital) || 15000;
-  if (Number(dailyLossLimit) > 0) state.config.dailyLossLimit = Number(dailyLossLimit);
-  if (Number(cooldownLosses) >= 1) state.config.cooldownLosses = Number(cooldownLosses);
-  if (Number(cooldownMinutes) >= 1) state.config.cooldownMinutes = Number(cooldownMinutes);
   if (apiKey) state.config.apiKey = String(apiKey).trim();
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
   if (accessToken) state.config.accessToken = String(accessToken).trim();
@@ -727,7 +740,6 @@ app.post("/api/config", async (req, res) => {
     mode: state.config.mode,
     autoTrading: state.config.autoTrading,
     capital: state.config.capital,
-    dailyLossLimit: state.config.dailyLossLimit,
     lotSize: getCurrentLotSize(),
     connected: state.s.connected,
     niftySpot: state.s.niftySpot,
@@ -773,29 +785,17 @@ app.post("/api/trigger-sniper", async (req, res) => {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
 
-  const todayPnl = getTodayRealizedPnl();
-  if (todayPnl <= -Math.abs(Number(state.config.dailyLossLimit || 2500))) {
-    return res.status(400).json({ error: `Daily Loss Limit (₹${state.config.dailyLossLimit}) hit. New trades blocked today.` });
-  }
-
-  if (state.s.cooldownUntil && Date.now() < Number(state.s.cooldownUntil)) {
-    const remSec = Math.ceil((Number(state.s.cooldownUntil) - Date.now()) / 1000);
-    return res.status(400).json({ error: `Trade Cooldown active (${remSec}s remaining after consecutive losses).` });
-  }
-
   const dir = (req.body && req.body.direction) === "PE" ? "PE" : "CE";
-  const reason = (req.body && req.body.reason) || "7/7 Sniper Signal";
+  const reason = (req.body && req.body.reason) || `7/7 Sniper ${dir}`;
   const spot = Number(state.s.niftySpot || 25921.2);
-  const atm = Math.round(spot / 50) * 50;
+  const availableBudget = state.config.mode === "LIVE"
+    ? Number(state.s.kiteMargin && state.s.kiteMargin.usableMargin ? state.s.kiteMargin.usableMargin : 0)
+    : Number(state.config.capital || 15000);
 
-  const chainRow = state.s.optionChain.find(r => Number(r.strike) === atm);
-  const liveLegPrice = chainRow ? (dir === "PE" ? chainRow.peLtp : chainRow.ceLtp) : 0;
-  const entryPrice = liveLegPrice > 0 ? Number(liveLegPrice.toFixed(2)) : 120.0;
-  const tradingSymbol = chainRow && (dir === "PE" ? chainRow.peSymbol : chainRow.ceSymbol)
-    ? (dir === "PE" ? chainRow.peSymbol : chainRow.ceSymbol)
-    : `NIFTY ${atm} ${dir}`;
-
-  const activeLotSize = Number(chainRow && (dir === "PE" ? chainRow.peLotSize : chainRow.ceLotSize)) || getCurrentLotSize();
+  const picked = pickBestAffordableStrike(dir, spot, availableBudget, getCurrentLotSize());
+  const entryPrice = picked.entryPrice;
+  const tradingSymbol = picked.symbol;
+  const activeLotSize = picked.lotSize;
 
   if (state.config.mode === "LIVE") {
     if (!state.config.accessToken) {
@@ -812,7 +812,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
 
     if (usableWallet <= 0 || usableWallet < oneLotCost) {
       return res.status(400).json({
-        error: `Kite Wallet Margin Kam Hai: Available ₹${usableWallet.toFixed(0)} | 1 Lot (${activeLotSize} Qty @ ₹${entryPrice}) ke liye कम से कम ₹${oneLotCost.toFixed(0)} chahiye`
+        error: `Kite Wallet Margin Kam Hai: Available ₹${usableWallet.toFixed(0)} | 1 Lot (${activeLotSize} Qty @ ₹${entryPrice}) ke liye ~₹${oneLotCost.toFixed(0)} chahiye`
       });
     }
 
@@ -836,7 +836,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
         side: dir,
         reason,
         symbol: tradingSymbol,
-        strike: atm,
+        strike: picked.strike,
         mode: "LIVE",
         isRealOrder: true,
         orderId,
@@ -847,7 +847,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
         entryPrice,
         ltp: entryPrice,
         sl: +(entryPrice - 15).toFixed(2),
-        target: +(entryPrice + 40).toFixed(2),
+        target: +(entryPrice + 45).toFixed(2),
         unrealizedPnl: 0
       };
       state.s.signalStatus = `REAL ${dir} #${orderId}`;
@@ -871,7 +871,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
     side: dir,
     reason,
     symbol: tradingSymbol,
-    strike: atm,
+    strike: picked.strike,
     mode: "PAPER",
     isRealOrder: false,
     orderId: null,
@@ -881,7 +881,7 @@ app.post("/api/trigger-sniper", async (req, res) => {
     entryPrice,
     ltp: entryPrice,
     sl: +(entryPrice - 15).toFixed(2),
-    target: +(entryPrice + 40).toFixed(2),
+    target: +(entryPrice + 45).toFixed(2),
     unrealizedPnl: 0
   };
   state.s.signalStatus = `PAPER ${dir} ACTIVE`;
@@ -918,16 +918,6 @@ app.post("/api/manual-exit", async (req, res) => {
   const now = new Date();
   const ist = getIstParts(now);
   const netPnl = Number(t.unrealizedPnl || 0);
-
-  if (netPnl < 0) {
-    state.s.consecutiveLosses += 1;
-    if (state.s.consecutiveLosses >= Number(state.config.cooldownLosses || 2)) {
-      state.s.cooldownUntil = Date.now() + Number(state.config.cooldownMinutes || 15) * 60 * 1000;
-    }
-  } else {
-    state.s.consecutiveLosses = 0;
-    state.s.cooldownUntil = null;
-  }
 
   const closedRow = {
     id: Date.now(),

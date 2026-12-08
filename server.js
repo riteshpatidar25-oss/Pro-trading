@@ -17,6 +17,13 @@ app.use(express.json());
 const DEFAULT_LOT_SIZE = 75;
 const PER_LOT_BUDGET_STEP = 15000;
 const NIFTY_SPOT_TOKEN = 256265;
+const MAX_DAILY_SL_HITS = 2;
+
+const TRAILING_GAPS = {
+  CONSERVATIVE: 20,
+  NORMAL: 15,
+  AGGRESSIVE: 10
+};
 
 const HIGH_IMPACT_WINDOWS = [
   { label: "RBI Policy / MPC Window", start: "09:55", end: "10:15" },
@@ -42,6 +49,7 @@ const state = {
   config: {
     mode: "PAPER",
     autoTrading: false,
+    trailingMode: "NORMAL",
     capital: 15000,
     apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
     apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
@@ -104,7 +112,7 @@ let multiTfCache = {
   c1h: [],
   fetchedAt: 0
 };
-let isSlExitRunning = false;
+let isTradeStepRunning = false;
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 10000;
@@ -160,11 +168,24 @@ function getTodayTradesCount() {
   return closedToday + openToday;
 }
 
+function getTodaySlHitsCount() {
+  const { dateStr } = getIstParts();
+  return state.s.tradeHistory.filter(t => {
+    if (!t || t.date !== dateStr) return false;
+    return /sl/i.test(String(t.reason || "")) && Number(t.netPnl || 0) < 0;
+  }).length;
+}
+
 function getTodayRealizedPnl() {
   const { dateStr } = getIstParts();
   return state.s.tradeHistory
     .filter(t => t && t.date === dateStr)
     .reduce((sum, t) => sum + Number(t.netPnl || 0), 0);
+}
+
+function getTrailingGapPts(modeName = state.config.trailingMode) {
+  const key = String(modeName || "NORMAL").toUpperCase();
+  return TRAILING_GAPS[key] || TRAILING_GAPS.NORMAL;
 }
 
 function evaluateNewsAndEventGuard(connected) {
@@ -730,6 +751,100 @@ function selectNearestExpiryContracts(instruments, spot) {
   return { expiryStr: chosenExpiry, byStrike, detectedLotSize };
 }
 
+// Lot-aware partial exit planner for 1, 2, or 3+ lots:
+// - 1 lot: holds through +100/+200 (trailing SL moves up) and full exits at +300 pts
+// - 2 lots: books 1 lot at +100 pts, remaining 1 lot at +200 pts (or earlier via Trail SL)
+// - 3+ lots: books 1 lot at +100 pts, 1 lot at +200 pts, remaining lots at +300 pts (or via Trail SL)
+function getPartialBookLotsForMilestone(t, milestonePts) {
+  const ls = Number(t.lotSize || getCurrentLotSize()) || DEFAULT_LOT_SIZE;
+  const remainingLots = Math.max(0, Math.floor(Number(t.qty || 0) / ls));
+  const initialLots = Math.max(remainingLots, Number(t.initialLots || t.lots || 1));
+
+  if (remainingLots <= 0) return 0;
+
+  if (initialLots === 1) {
+    return milestonePts >= 300 ? 1 : 0;
+  }
+
+  if (initialLots === 2) {
+    if (milestonePts >= 200) return remainingLots; // closes 2nd lot at +200
+    if (milestonePts >= 100 && remainingLots > 1) return 1; // closes 1st lot at +100
+    return 0;
+  }
+
+  // 3 or more initial lots
+  if (milestonePts >= 300) return remainingLots;
+  if (milestonePts >= 200 && remainingLots > 1) return 1;
+  if (milestonePts >= 100 && remainingLots > 1) return 1;
+  return 0;
+}
+
+async function bookPartialLotsInternal(bookLots, reasonText) {
+  const t = state.s.activeTrade;
+  if (!t || bookLots <= 0) return null;
+
+  const ls = Number(t.lotSize || getCurrentLotSize()) || DEFAULT_LOT_SIZE;
+  const currentLots = Math.max(0, Math.floor(Number(t.qty || 0) / ls));
+  const actualLots = Math.min(currentLots, Number(bookLots));
+  const actualCloseQty = actualLots * ls;
+  if (actualCloseQty <= 0) return null;
+
+  let exitOrderId = null;
+  if (t.isRealOrder && state.config.mode === "LIVE") {
+    const kc = createKcClient();
+    if (kc && state.config.accessToken) {
+      const exitResp = await kc.placeOrder("regular", {
+        exchange: "NFO",
+        tradingsymbol: t.symbol,
+        transaction_type: "SELL",
+        quantity: actualCloseQty,
+        product: "MIS",
+        order_type: "MARKET"
+      });
+      exitOrderId = (exitResp && exitResp.order_id) || `PART-${Date.now()}`;
+    }
+  }
+
+  const now = new Date();
+  const ist = getIstParts(now);
+  const ptsMove = Number((t.ltp - t.entryPrice).toFixed(2));
+  const bookedPnl = Math.round(ptsMove * actualCloseQty);
+  const remainingQty = Math.max(0, Number(t.qty || 0) - actualCloseQty);
+  const remainingLots = Math.max(0, Math.floor(remainingQty / ls));
+
+  const partialRow = {
+    id: Date.now() + Math.floor(Math.random() * 1000),
+    timestamp: now.toISOString(),
+    date: ist.dateStr,
+    time: ist.hhmm,
+    symbol: t.symbol,
+    reason: reasonText,
+    mode: t.mode || "PAPER",
+    isRealOrder: Boolean(t.isRealOrder),
+    orderId: exitOrderId || t.orderId || null,
+    lotSize: ls,
+    lots: actualLots,
+    qty: actualCloseQty,
+    entryPrice: t.entryPrice,
+    exitPrice: t.ltp,
+    netPnl: bookedPnl
+  };
+
+  state.s.tradeHistory.unshift(partialRow);
+
+  if (remainingQty <= 0) {
+    state.s.activeTrade = null;
+    state.s.signalStatus = "WAIT";
+  } else {
+    t.qty = remainingQty;
+    t.lots = remainingLots;
+    t.unrealizedPnl = Math.round(ptsMove * remainingQty);
+  }
+
+  pushAlert("EXIT", `${reasonText}: ${t.symbol} (${actualLots} Lot / ${actualCloseQty} Qty @ ₹${t.ltp}, ${bookedPnl >= 0 ? "+" : ""}₹${bookedPnl})`);
+  return partialRow;
+}
+
 async function closeActiveTradeInternal(reasonOverride = null) {
   const t = state.s.activeTrade;
   if (!t) return null;
@@ -794,44 +909,83 @@ async function updateActiveTradePnl() {
     t.ltp = Math.max(5, +(t.entryPrice + strikeDiff * 0.45).toFixed(2));
   }
 
-  const pointsMove = Number((t.ltp - t.entryPrice).toFixed(2));
+  const entryPx = Number(t.entryPrice);
+  const prevPeak = Number(t.peakLtp || entryPx);
+  if (t.ltp > prevPeak) {
+    t.peakLtp = Number(t.ltp.toFixed(2));
+  }
+
+  const pointsMove = Number((t.ltp - entryPx).toFixed(2));
+  const peakMove = Number((t.peakLtp - entryPx).toFixed(2));
   const initialRiskPts = Number(t.initialRiskPts || 15);
-  const baseSl = Number((t.entryPrice - initialRiskPts).toFixed(2));
+  const baseSl = Number((entryPx - initialRiskPts).toFixed(2));
+  const gapPts = getTrailingGapPts(t.trailingMode || state.config.trailingMode);
+  t.trailingMode = String(t.trailingMode || state.config.trailingMode || "NORMAL").toUpperCase();
+  t.trailingGap = gapPts;
 
   let trailedSl = baseSl;
-  if (pointsMove > 200) {
-    trailedSl = Number((t.ltp - 30).toFixed(2));
-  } else if (pointsMove >= 200) {
-    trailedSl = Number((t.entryPrice + 170).toFixed(2));
-  } else if (pointsMove >= 150) {
-    trailedSl = Number((t.entryPrice + 120).toFixed(2));
-  } else if (pointsMove >= 100) {
-    trailedSl = Number((t.entryPrice + 75).toFixed(2));
-  } else if (pointsMove >= 75) {
-    trailedSl = Number((t.entryPrice + 50).toFixed(2));
-  } else if (pointsMove >= 45) {
-    trailedSl = Number((t.entryPrice + 25).toFixed(2));
-  } else if (pointsMove >= 25) {
-    trailedSl = Number(t.entryPrice.toFixed(2));
+  if (peakMove >= 200) {
+    trailedSl = Math.max(entryPx + 115, Number((t.peakLtp - gapPts).toFixed(2)));
+  } else if (peakMove >= 130) {
+    trailedSl = Math.max(entryPx + 65, Number((t.peakLtp - gapPts).toFixed(2)));
+  } else if (peakMove >= 30) {
+    trailedSl = Math.max(entryPx + 15, Number((t.peakLtp - gapPts).toFixed(2)));
+  } else if (peakMove >= 10) {
+    trailedSl = Math.max(entryPx - 5, Number((t.peakLtp - gapPts).toFixed(2)));
   }
 
   const prevSl = Number(t.sl || baseSl);
   if (trailedSl > prevSl) {
     t.sl = trailedSl;
-    pushAlert("TRAIL_SL", `Trail SL shifted to ₹${t.sl} on ${t.symbol} (+${pointsMove.toFixed(1)} pts)`);
+    pushAlert("TRAIL_SL", `Trail SL shifted to ₹${t.sl} on ${t.symbol} (High ₹${t.peakLtp}, ${t.trailingMode} -${gapPts} gap)`);
   }
 
   t.unrealizedPnl = Math.round(pointsMove * t.qty);
 
-  if (!isSlExitRunning && Number(t.ltp) <= Number(t.sl)) {
-    isSlExitRunning = true;
-    try {
-      await closeActiveTradeInternal(t.sl >= t.entryPrice ? "Trail SL Profit Lock Hit" : "Trail SL Hit");
-    } catch (_) {
-      // Keep active trade open if broker exit call fails
-    } finally {
-      isSlExitRunning = false;
+  if (isTradeStepRunning) return;
+  isTradeStepRunning = true;
+
+  try {
+    if (Number(t.ltp) <= Number(t.sl)) {
+      await closeActiveTradeInternal(t.sl >= entryPx ? "Trail SL Profit Lock Hit" : "SL Hit");
+      return;
     }
+
+    if (!t.booked300 && pointsMove >= 300) {
+      t.booked300 = true;
+      const bookL = getPartialBookLotsForMilestone(t, 300);
+      if (bookL > 0) {
+        await bookPartialLotsInternal(bookL, "Target +300 pts Full Book");
+        return;
+      }
+    }
+
+    if (!t.booked200 && pointsMove >= 200) {
+      t.booked200 = true;
+      const bookL = getPartialBookLotsForMilestone(t, 200);
+      if (bookL > 0) {
+        await bookPartialLotsInternal(bookL, `Target +200 pts (${bookL} Lot Book)`);
+        if (!state.s.activeTrade) return;
+      }
+    }
+
+    if (!t.booked100 && pointsMove >= 100) {
+      t.booked100 = true;
+      const bookL = getPartialBookLotsForMilestone(t, 100);
+      if (bookL > 0) {
+        await bookPartialLotsInternal(bookL, `Target +100 pts (${bookL} Lot Book)`);
+        if (!state.s.activeTrade) return;
+      }
+    }
+
+    if (state.s.activeTrade) {
+      const curPts = Number((state.s.activeTrade.ltp - state.s.activeTrade.entryPrice).toFixed(2));
+      state.s.activeTrade.unrealizedPnl = Math.round(curPts * state.s.activeTrade.qty);
+    }
+  } catch (_) {
+    // Keep active trade open if order call fails
+  } finally {
+    isTradeStepRunning = false;
   }
 }
 
@@ -1040,6 +1194,8 @@ app.get("/api/status", async (req, res) => {
     config: {
       ...state.config,
       apiSecret: state.config.apiSecret ? "********" : "",
+      maxDailySlHits: MAX_DAILY_SL_HITS,
+      todaySlHits: getTodaySlHitsCount(),
       todayTrades: getTodayTradesCount(),
       todayRealizedPnl: getTodayRealizedPnl(),
       lotPlan: getLotPlanFromBudget(activeBudget, getCurrentLotSize())
@@ -1148,9 +1304,12 @@ app.get("/api/multibaggers", async (req, res) => {
 });
 
 app.post("/api/config", async (req, res) => {
-  const { mode, autoTrading, capital, apiKey, apiSecret, accessToken } = req.body || {};
+  const { mode, autoTrading, trailingMode, capital, apiKey, apiSecret, accessToken } = req.body || {};
   if (mode === "PAPER" || mode === "LIVE") state.config.mode = mode;
   if (typeof autoTrading === "boolean") state.config.autoTrading = autoTrading;
+  if (trailingMode && TRAILING_GAPS[String(trailingMode).toUpperCase()]) {
+    state.config.trailingMode = String(trailingMode).toUpperCase();
+  }
   if (capital) state.config.capital = Number(capital) || 15000;
   if (apiKey) state.config.apiKey = String(apiKey).trim();
   if (apiSecret) state.config.apiSecret = String(apiSecret).trim();
@@ -1161,6 +1320,7 @@ app.post("/api/config", async (req, res) => {
     ok: true,
     mode: state.config.mode,
     autoTrading: state.config.autoTrading,
+    trailingMode: state.config.trailingMode,
     capital: state.config.capital,
     lotSize: getCurrentLotSize(),
     connected: state.s.connected,
@@ -1206,6 +1366,18 @@ app.post("/api/trigger-sniper", async (req, res) => {
   if (state.s.activeTrade) {
     return res.status(400).json({ error: "An active trade is already open. Exit it first." });
   }
+
+  const slHitsToday = getTodaySlHitsCount();
+  if (slHitsToday >= MAX_DAILY_SL_HITS) {
+    return res.status(400).json({
+      error: `Aaj ${MAX_DAILY_SL_HITS} trades ke SL hit ho chuke hain — aaj ke din aur trade nahi li jayegi.`
+    });
+  }
+
+  const trailingMode = (req.body && req.body.trailingMode && TRAILING_GAPS[String(req.body.trailingMode).toUpperCase()])
+    ? String(req.body.trailingMode).toUpperCase()
+    : state.config.trailingMode;
+  const trailingGap = getTrailingGapPts(trailingMode);
 
   const todayRealized = getTodayRealizedPnl();
   const initialRiskPts = todayRealized >= 1500 ? 10 : 15;
@@ -1269,17 +1441,24 @@ app.post("/api/trigger-sniper", async (req, res) => {
         orderId,
         walletMarginUsed: usableWallet,
         lotSize: activeLotSize,
+        initialLots: finalLots,
         lots: finalLots,
         qty: finalQty,
         entryPrice,
         ltp: entryPrice,
+        peakLtp: entryPrice,
+        trailingMode,
+        trailingGap,
         initialRiskPts,
         sl: +(entryPrice - initialRiskPts).toFixed(2),
-        target: +(entryPrice + 250).toFixed(2),
+        target: +(entryPrice + 300).toFixed(2),
+        booked100: false,
+        booked200: false,
+        booked300: false,
         unrealizedPnl: 0
       };
       state.s.signalStatus = `REAL ${dir} #${orderId}`;
-      pushAlert("BUY", `REAL BUY ${tradingSymbol} @ ₹${entryPrice} (${finalQty} Qty, SL -${initialRiskPts} pts)`);
+      pushAlert("BUY", `REAL BUY ${tradingSymbol} @ ₹${entryPrice} (${finalLots} Lot / ${finalQty} Qty · ${trailingMode} -${trailingGap} gap)`);
       return res.json({
         ok: true,
         isRealOrder: true,
@@ -1306,17 +1485,24 @@ app.post("/api/trigger-sniper", async (req, res) => {
     isRealOrder: false,
     orderId: null,
     lotSize: activeLotSize,
+    initialLots: paperPlan.finalLots,
     lots: paperPlan.finalLots,
     qty: paperPlan.qty,
     entryPrice,
     ltp: entryPrice,
+    peakLtp: entryPrice,
+    trailingMode,
+    trailingGap,
     initialRiskPts,
     sl: +(entryPrice - initialRiskPts).toFixed(2),
-    target: +(entryPrice + 250).toFixed(2),
+    target: +(entryPrice + 300).toFixed(2),
+    booked100: false,
+    booked200: false,
+    booked300: false,
     unrealizedPnl: 0
   };
   state.s.signalStatus = `PAPER ${dir} ACTIVE`;
-  pushAlert("BUY", `PAPER BUY ${tradingSymbol} @ ₹${entryPrice} (${paperPlan.qty} Qty, SL -${initialRiskPts} pts)`);
+  pushAlert("BUY", `PAPER BUY ${tradingSymbol} @ ₹${entryPrice} (${paperPlan.finalLots} Lot / ${paperPlan.qty} Qty · ${trailingMode} -${trailingGap} gap)`);
   return res.json({ ok: true, isRealOrder: false, orderId: null, lotSize: activeLotSize, activeTrade: state.s.activeTrade });
 });
 

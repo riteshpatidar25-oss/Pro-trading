@@ -94,6 +94,7 @@ const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const CANDLE_CACHE_MS = 20000;
 
 function getIstParts(dateObj = new Date()) {
+  const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
     year: "numeric",
@@ -102,7 +103,7 @@ function getIstParts(dateObj = new Date()) {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false
-  }).formatToParts(dateObj);
+  }).formatToParts(d);
 
   const map = {};
   for (const p of parts) map[p.type] = p.value;
@@ -110,6 +111,19 @@ function getIstParts(dateObj = new Date()) {
     dateStr: `${map.year}-${map.month}-${map.day}`,
     hhmm: `${map.hour}:${map.minute}`
   };
+}
+
+function formatIstReadable(dateObj) {
+  const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  }).format(d);
 }
 
 function evaluateNewsAndEventGuard(connected) {
@@ -262,42 +276,49 @@ function calcADX14(candles, period = 14) {
   return Number(adx.toFixed(1));
 }
 
+async function fetchMultiTfCandlesIfNeeded(kc, force = false) {
+  const now = Date.now();
+  if (!force && multiTfCache.c5m.length > 0 && (now - multiTfCache.fetchedAt) < CANDLE_CACHE_MS) {
+    return multiTfCache;
+  }
+  if (!kc || !state.config.accessToken) return multiTfCache;
+
+  const from5m = new Date(now - 7 * 24 * 60 * 60 * 1000);
+  const from15m = new Date(now - 14 * 24 * 60 * 60 * 1000);
+  const from1h = new Date(now - 30 * 24 * 60 * 60 * 1000);
+  const toDate = new Date(now);
+
+  const [h5, h15, h60] = await Promise.all([
+    kc.getHistoricalData(NIFTY_SPOT_TOKEN, "5minute", from5m, toDate, false),
+    kc.getHistoricalData(NIFTY_SPOT_TOKEN, "15minute", from15m, toDate, false),
+    kc.getHistoricalData(NIFTY_SPOT_TOKEN, "60minute", from1h, toDate, false)
+  ]);
+
+  multiTfCache = {
+    c5m: Array.isArray(h5) ? h5 : [],
+    c15m: Array.isArray(h15) ? h15 : [],
+    c1h: Array.isArray(h60) ? h60 : [],
+    fetchedAt: now
+  };
+  return multiTfCache;
+}
+
 async function computeRealIndicators(kc, spot) {
   const ist = getIstParts();
-  const now = Date.now();
-
-  if (!(multiTfCache.c5m.length > 0 && (now - multiTfCache.fetchedAt) < CANDLE_CACHE_MS)) {
-    try {
-      const from5m = new Date(now - 5 * 24 * 60 * 60 * 1000);
-      const from15m = new Date(now - 10 * 24 * 60 * 60 * 1000);
-      const from1h = new Date(now - 25 * 24 * 60 * 60 * 1000);
-      const toDate = new Date(now);
-
-      const [h5, h15, h60] = await Promise.all([
-        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "5minute", from5m, toDate, false),
-        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "15minute", from15m, toDate, false),
-        kc.getHistoricalData(NIFTY_SPOT_TOKEN, "60minute", from1h, toDate, false)
-      ]);
-
-      multiTfCache = {
-        c5m: Array.isArray(h5) ? h5 : [],
-        c15m: Array.isArray(h15) ? h15 : [],
-        c1h: Array.isArray(h60) ? h60 : [],
-        fetchedAt: now
-      };
-    } catch (err) {
-      state.s.indicators = {
-        hasRealCandles: false,
-        source: "CANDLE_ERROR",
-        emaSpreadPts: null,
-        vwapDiffPts: null,
-        adx14: null,
-        orbPts: null,
-        trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
-        error: (err && err.message) || "Historical candles fetch failed"
-      };
-      return;
-    }
+  try {
+    await fetchMultiTfCandlesIfNeeded(kc, false);
+  } catch (err) {
+    state.s.indicators = {
+      hasRealCandles: false,
+      source: "CANDLE_ERROR",
+      emaSpreadPts: null,
+      vwapDiffPts: null,
+      adx14: null,
+      orbPts: null,
+      trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
+      error: (err && err.message) || "Historical candles fetch failed"
+    };
+    return;
   }
 
   const c5m = multiTfCache.c5m;
@@ -349,6 +370,163 @@ async function computeRealIndicators(kc, spot) {
       tf1h: getCandleTrendLabel(multiTfCache.c1h)
     },
     error: null
+  };
+}
+
+function runRealCandleBacktest(candles, qtyPerTrade) {
+  const valid = (Array.isArray(candles) ? candles : []).filter(
+    c => c && Number.isFinite(Number(c.open)) && Number.isFinite(Number(c.high)) && Number.isFinite(Number(c.low)) && Number.isFinite(Number(c.close)) && c.date
+  );
+
+  if (valid.length < 30) {
+    return {
+      ok: false,
+      error: "Real 5m historical candles available nahi hain (kam se kam 30 bars chahiye). Pehle Kite session generate/sync karein."
+    };
+  }
+
+  const fromStamp = formatIstReadable(new Date(valid[0].date));
+  const toStamp = formatIstReadable(new Date(valid[valid.length - 1].date));
+
+  const targetPts = 35;
+  const slPts = 15;
+  const holdBars = 12;
+
+  const trades = [];
+  let wins = 0;
+  let losses = 0;
+  let grossWinPts = 0;
+  let grossLossPts = 0;
+  let netPts = 0;
+  let peakPts = 0;
+  let maxDdPts = 0;
+  let lastTradeExitIdx = -1;
+
+  for (let i = 22; i < valid.length - 1; i++) {
+    if (i <= lastTradeExitIdx) continue;
+
+    const sliceUpToNow = valid.slice(0, i + 1);
+    const closes = sliceUpToNow.map(b => Number(b.close));
+    const ema9 = calcEMA(closes, 9);
+    const ema21 = calcEMA(closes, 21);
+    const adx = calcADX14(sliceUpToNow, 14);
+    const barDateIst = getIstParts(new Date(valid[i].date));
+    const vwap = calcSessionVWAP(sliceUpToNow, barDateIst.dateStr);
+
+    if (ema9 === null || ema21 === null || adx === null) continue;
+
+    const closeNow = Number(valid[i].close);
+    const emaSpread = ema9 - ema21;
+    const vwapDiff = vwap !== null ? (closeNow - vwap) : 0;
+
+    let side = null;
+    if (emaSpread >= 8 && adx >= 20 && (vwap === null || vwapDiff >= 5)) {
+      side = "CE";
+    } else if (emaSpread <= -8 && adx >= 20 && (vwap === null || vwapDiff <= -5)) {
+      side = "PE";
+    }
+
+    if (!side) continue;
+
+    const entrySpot = closeNow;
+    let exitSpot = closeNow;
+    let exitIdx = Math.min(valid.length - 1, i + holdBars);
+    let exitReason = "Time Exit";
+
+    for (let j = i + 1; j <= exitIdx; j++) {
+      const bar = valid[j];
+      const h = Number(bar.high);
+      const l = Number(bar.low);
+      const c = Number(bar.close);
+
+      if (side === "CE") {
+        const favMove = h - entrySpot;
+        const advMove = entrySpot - l;
+        if (favMove >= targetPts) {
+          exitSpot = +(entrySpot + targetPts).toFixed(2);
+          exitReason = "Target (+35 pts)";
+          exitIdx = j;
+          break;
+        }
+        if (advMove >= slPts) {
+          exitSpot = +(entrySpot - slPts).toFixed(2);
+          exitReason = "SL (-15 pts)";
+          exitIdx = j;
+          break;
+        }
+        exitSpot = c;
+      } else {
+        const favMove = entrySpot - l;
+        const advMove = h - entrySpot;
+        if (favMove >= targetPts) {
+          exitSpot = +(entrySpot - targetPts).toFixed(2);
+          exitReason = "Target (+35 pts)";
+          exitIdx = j;
+          break;
+        }
+        if (advMove >= slPts) {
+          exitSpot = +(entrySpot + slPts).toFixed(2);
+          exitReason = "SL (-15 pts)";
+          exitIdx = j;
+          break;
+        }
+        exitSpot = c;
+      }
+    }
+
+    const ptsEarned = side === "CE"
+      ? Number((exitSpot - entrySpot).toFixed(1))
+      : Number((entrySpot - exitSpot).toFixed(1));
+
+    if (ptsEarned >= 0) {
+      wins += 1;
+      grossWinPts += ptsEarned;
+    } else {
+      losses += 1;
+      grossLossPts += Math.abs(ptsEarned);
+    }
+
+    netPts = Number((netPts + ptsEarned).toFixed(1));
+    if (netPts > peakPts) peakPts = netPts;
+    const dd = Number((peakPts - netPts).toFixed(1));
+    if (dd > maxDdPts) maxDdPts = dd;
+
+    lastTradeExitIdx = exitIdx;
+    trades.push({
+      side,
+      entrySpot: entrySpot.toFixed(1),
+      exitSpot: Number(exitSpot).toFixed(1),
+      pts: ptsEarned,
+      reason: exitReason,
+      time: formatIstReadable(new Date(valid[i].date))
+    });
+  }
+
+  const totalTrades = trades.length;
+  const winRate = totalTrades > 0 ? Math.round((wins / totalTrades) * 100) : 0;
+  const profitFactor = grossLossPts > 0
+    ? (grossWinPts / grossLossPts).toFixed(2)
+    : (grossWinPts > 0 ? "MAX" : "0.00");
+  const estRupees = Math.round(netPts * (Number(qtyPerTrade) || DEFAULT_LOT_SIZE));
+
+  return {
+    ok: true,
+    data: {
+      source: "KITE_5M_HISTORICAL",
+      fromStamp,
+      toStamp,
+      barsAnalyzed: valid.length,
+      trades: totalTrades,
+      wins,
+      losses,
+      winRate,
+      profitFactor,
+      maxDdPts: maxDdPts.toFixed(1),
+      netPoints: `${netPts >= 0 ? "+" : ""}${netPts.toFixed(1)} pts`,
+      estRupees: `${estRupees >= 0 ? "+" : ""}₹${estRupees.toLocaleString("en-IN")}`,
+      qtyUsed: Number(qtyPerTrade) || DEFAULT_LOT_SIZE,
+      legs: trades.slice(-8).reverse()
+    }
   };
 }
 
@@ -723,6 +901,31 @@ app.get("/api/status", async (req, res) => {
     },
     s: state.s
   });
+});
+
+app.post("/api/backtest", async (req, res) => {
+  const kc = createKcClient();
+  if (!kc || !state.config.accessToken) {
+    return res.status(400).json({
+      ok: false,
+      error: "Real 5m historical candles ke liye Kite Access Token active hona zaroori hai."
+    });
+  }
+
+  try {
+    await fetchMultiTfCandlesIfNeeded(kc, true);
+    const qtyPerTrade = Number((req.body && req.body.qty) || getCurrentLotSize());
+    const result = runRealCandleBacktest(multiTfCache.c5m, qtyPerTrade);
+    if (!result.ok) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: `Kite historical data error: ${(err && err.message) || "Failed to load candles"}`
+    });
+  }
 });
 
 app.post("/api/config", async (req, res) => {

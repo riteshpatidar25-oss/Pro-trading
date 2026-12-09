@@ -261,15 +261,60 @@ function calcAdx(candles, period = 14) {
   return Number(adx.toFixed(1));
 }
 
+function calcSessionVwap(candles) {
+  if (!Array.isArray(candles) || !candles.length) return null;
+  const todayKey = getTodayIstKey();
+  const todayBars = candles.filter(c => getTodayIstKeyFromDate(c.date) === todayKey);
+  const bars = todayBars.length >= 2 ? todayBars : candles.slice(-20);
+
+  let pvSum = 0;
+  let volSum = 0;
+  let typicalSum = 0;
+
+  for (const b of bars) {
+    const typ = (Number(b.high) + Number(b.low) + Number(b.close)) / 3;
+    const vol = Number(b.volume || 0);
+    typicalSum += typ;
+    if (vol > 0) {
+      pvSum += typ * vol;
+      volSum += vol;
+    }
+  }
+
+  return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
+}
+
+// Multi-factor trend: EMA(9/21) + VWAP + Recent 3-Candle Momentum
 function classifyTfTrend(candles) {
   if (!Array.isArray(candles) || candles.length < 22) return "NO DATA";
   const closes = candles.map(c => Number(c.close));
   const e9 = calcEma(closes, 9);
   const e21 = calcEma(closes, 21);
   if (e9 === null || e21 === null) return "NO DATA";
-  const diff = e9 - e21;
-  if (diff >= 6) return "BULLISH";
-  if (diff <= -6) return "BEARISH";
+
+  const spread = e9 - e21;
+  const lastClose = closes[closes.length - 1];
+  const vwap = calcSessionVwap(candles);
+  const recent3 = candles.slice(-3);
+
+  let greenCandles = 0;
+  let redCandles = 0;
+  for (const c of recent3) {
+    const o = Number(c.open || c.close);
+    const cl = Number(c.close || 0);
+    if (cl > o) greenCandles++;
+    else if (cl < o) redCandles++;
+  }
+
+  const aboveVwap = vwap === null ? spread > 0 : lastClose >= vwap;
+  const belowVwap = vwap === null ? spread < 0 : lastClose <= vwap;
+
+  if (spread >= 4 && aboveVwap && greenCandles >= redCandles) {
+    return "BULLISH";
+  }
+  if (spread <= -4 && belowVwap && redCandles >= greenCandles) {
+    return "BEARISH";
+  }
   return "SIDEWAYS";
 }
 
@@ -305,12 +350,8 @@ function computeIndicatorsFromCandles(c5m, c15m) {
   const todayBars = c5m.filter(c => getTodayIstKeyFromDate(c.date) === todayKey);
   const sessionBars = todayBars.length >= 3 ? todayBars : c5m.slice(-24);
 
-  let typicalSum = 0;
-  for (const b of sessionBars) {
-    typicalSum += (Number(b.high) + Number(b.low) + Number(b.close)) / 3;
-  }
-  const sessionAvg = typicalSum / Math.max(1, sessionBars.length);
-  const vwapDiffPts = Number((lastClose - sessionAvg).toFixed(1));
+  const sessionVwap = calcSessionVwap(c5m);
+  const vwapDiffPts = sessionVwap !== null ? Number((lastClose - sessionVwap).toFixed(1)) : null;
 
   const orbBars = sessionBars.slice(0, 3);
   const orbHigh = Math.max(...orbBars.map(b => Number(b.high)));
@@ -338,7 +379,7 @@ function computeIndicatorsFromCandles(c5m, c15m) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 20000 && candleCache.data) return;
+  if (Date.now() - candleCache.fetchedAt < 8000 && candleCache.data) return;
   try {
     const to = new Date();
     const from5m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);

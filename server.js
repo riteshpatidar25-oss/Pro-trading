@@ -64,6 +64,8 @@ const state = {
     vwapDiffPts: null,
     adx14: null,
     orbPts: null,
+    twoCandleDir: "NEUTRAL",
+    spotOverExtensionPts: 0,
     trends: { tf5m: "NO DATA" },
     error: null
   },
@@ -350,6 +352,22 @@ function classify5mTrend(candles, liveSpot = null) {
   return "SIDEWAYS";
 }
 
+function getTwoCandleMomentum(candles) {
+  if (!Array.isArray(candles) || candles.length < 3) return "NEUTRAL";
+  const lastTwoClosed = candles.slice(-3, -1);
+  let bull = 0;
+  let bear = 0;
+  for (const c of lastTwoClosed) {
+    const o = Number(c.open || c.close);
+    const cl = Number(c.close || 0);
+    if (cl > o) bull++;
+    else if (cl < o) bear++;
+  }
+  if (bull >= 2) return "BULLISH";
+  if (bear >= 2) return "BEARISH";
+  return "NEUTRAL";
+}
+
 function computeIndicatorsFromCandles(c5m) {
   if (!Array.isArray(c5m) || c5m.length < 25) {
     state.indicators = {
@@ -359,6 +377,8 @@ function computeIndicatorsFromCandles(c5m) {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
+      twoCandleDir: "NEUTRAL",
+      spotOverExtensionPts: 0,
       trends: { tf5m: "NO DATA" },
       error: "Insufficient 5m historical candles"
     };
@@ -372,6 +392,8 @@ function computeIndicatorsFromCandles(c5m) {
   const ema9 = calcEma(liveSeries, 9);
   const ema21 = calcEma(liveSeries, 21);
   const emaSpreadPts = ema9 !== null && ema21 !== null ? Number((ema9 - ema21).toFixed(1)) : null;
+  const spotOverExtensionPts = ema9 !== null ? Number((liveSpot - ema9).toFixed(1)) : 0;
+  const twoCandleDir = getTwoCandleMomentum(c5m);
 
   const todayKey = getTodayIstKey();
   const todayBars = c5m.filter(c => getTodayIstKeyFromDate(c.date) === todayKey);
@@ -405,6 +427,8 @@ function computeIndicatorsFromCandles(c5m) {
     vwapDiffPts,
     adx14,
     orbPts,
+    twoCandleDir,
+    spotOverExtensionPts,
     trends: {
       tf5m: classify5mTrend(liveCandlesForAdx, liveSpot)
     },
@@ -531,7 +555,7 @@ function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
     prevPeak = peak;
     peak = px;
     higherHigh = px >= prevPeak;
-  } else if (px >= prev.lastLtp && px >= peak * 0.995) {
+  } else if (px >= prev.lastLtp && px >= peak * 0.992) {
     higherHigh = true;
   }
 
@@ -571,6 +595,8 @@ function evaluateServerSetups() {
   const vwapDiff = hasReal && typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
   const adx14 = hasReal && typeof ind.adx14 === "number" ? ind.adx14 : null;
   const orbPts = hasReal && typeof ind.orbPts === "number" ? ind.orbPts : null;
+  const twoCandleDir = ind.twoCandleDir || "NEUTRAL";
+  const overExt = Number(ind.spotOverExtensionPts || 0);
   const pcr = state.connected && typeof state.bigPlayer.pcr === "number" ? state.bigPlayer.pcr : null;
   const guardSafe = Boolean(state.newsGuard && state.newsGuard.safe) && !config.manualEventBlock;
   const marketActive = state.connected && (Date.now() - lastTickChangeAt <= 30000);
@@ -585,11 +611,14 @@ function evaluateServerSetups() {
 
   const tf5m = trends.tf5m || "NO DATA";
 
+  const ceNotStretched = overExt <= 45;
+  const peNotStretched = overExt >= -45;
+
   const ceMet = [
-    emaSpread !== null && emaSpread >= 8,
+    emaSpread !== null && emaSpread >= 8 && ceNotStretched,
     orbPts !== null && orbPts >= 20,
     adx14 !== null && adx14 >= 22,
-    vwapDiff !== null && vwapDiff >= 10,
+    vwapDiff !== null && vwapDiff >= 10 && twoCandleDir === "BULLISH",
     pcr !== null && pcr >= 1.05,
     guardSafe,
     marketActive,
@@ -597,10 +626,10 @@ function evaluateServerSetups() {
   ].filter(Boolean).length;
 
   const peMet = [
-    emaSpread !== null && emaSpread <= -8,
+    emaSpread !== null && emaSpread <= -8 && peNotStretched,
     orbPts !== null && orbPts <= -20,
     adx14 !== null && adx14 >= 22,
-    vwapDiff !== null && vwapDiff <= -10,
+    vwapDiff !== null && vwapDiff <= -10 && twoCandleDir === "BEARISH",
     pcr !== null && pcr <= 0.95,
     guardSafe,
     marketActive,
@@ -913,7 +942,6 @@ async function manageOpenPosition() {
   const tf5m = ind.trends?.tf5m || "NO DATA";
   const ev = evaluateServerSetups();
 
-  // Cut timepass theta decay early when spot has no real drive and premium is bleeding
   const spotStagnantSec = (Date.now() - spotMoveAnchor.at) / 1000;
   const spotRangeMove = Math.abs(Number(state.niftySpot) - Number(spotMoveAnchor.spot || state.niftySpot));
   const bleedingPremium = t.ltp < Number(t.peakLtp || t.entryPrice) - 4 && t.ltp <= t.entryPrice - 2;

@@ -48,6 +48,8 @@ const state = {
   lastUpdatedAt: null,
   niftySpot: 25921.2,
   prevSpot: 25921.2,
+  spotDayChangePts: 0,
+  spotDayChangePct: 0,
   lotSize: DEFAULT_LOT_SIZE,
   activeExpiry: null,
   optionChain: [],
@@ -84,6 +86,7 @@ let candleCache = { fetchedAt: 0, data: null };
 let marginCache = { fetchedAt: 0 };
 let lastTickChangeAt = 0;
 let prevChainSig = "";
+let spotMoveAnchor = { spot: state.niftySpot, at: Date.now() };
 
 const premiumTracker = new Map();
 
@@ -126,6 +129,7 @@ function formatIstTime(dateObj = new Date()) {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
     hour12: false
   }).format(dateObj);
 }
@@ -468,7 +472,6 @@ function getPerTradeBudgetCap() {
   return Math.max(0, Math.round(pool * allocRatio));
 }
 
-// Relaxed gaps (16 / 22 / 25 pts) so normal option pullback doesn't cut SL prematurely
 function resolveAutoTrailing(adx14, tf5m) {
   const trending5m = tf5m === "BULLISH" || tf5m === "BEARISH";
   if (typeof adx14 === "number" && adx14 >= 30 && trending5m) {
@@ -753,6 +756,8 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     }
 
     const initialSl = Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2));
+    const nowObj = new Date();
+    const entryTimeStr = formatIstTime(nowObj);
 
     state.activeTrade = {
       symbol: picked.symbol,
@@ -771,11 +776,12 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       isRealOrder,
       orderId,
       exitRetryNeeded: false,
-      openedAt: new Date().toISOString(),
+      entryTime: entryTimeStr,
+      openedAt: nowObj.toISOString(),
       reason: customReason
     };
 
-    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${lots}L / ${qty}Q) @ ₹${actualEntryPrice}`);
+    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} (${lots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryTimeStr}]`);
     return state.activeTrade;
   } finally {
     isPositionActionBusy = false;
@@ -818,6 +824,7 @@ async function closeActiveTradePosition(reason = "Manual Exit") {
     const closed = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       time: formatIstTime(now),
+      entryTime: t.entryTime || (t.openedAt ? formatIstTime(new Date(t.openedAt)) : ""),
       date: getTodayIstKey(),
       closedAt: now.toISOString(),
       reason,
@@ -906,6 +913,17 @@ async function manageOpenPosition() {
   const tf5m = ind.trends?.tf5m || "NO DATA";
   const ev = evaluateServerSetups();
 
+  // Cut timepass theta decay early when spot has no real drive and premium is bleeding
+  const spotStagnantSec = (Date.now() - spotMoveAnchor.at) / 1000;
+  const spotRangeMove = Math.abs(Number(state.niftySpot) - Number(spotMoveAnchor.spot || state.niftySpot));
+  const bleedingPremium = t.ltp < Number(t.peakLtp || t.entryPrice) - 4 && t.ltp <= t.entryPrice - 2;
+  if (ageSec >= 90 && spotStagnantSec >= 60 && spotRangeMove < 6 && bleedingPremium && (tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 22))) {
+    try {
+      await closeActiveTradePosition("Smart Exit: Timepass Premium Decay");
+    } catch (_) {}
+    return;
+  }
+
   if (emaSpread !== null) {
     if (t.direction === "CE" && emaSpread < -2) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bearish Cross"); } catch (_) {}
@@ -970,10 +988,21 @@ async function runMarketTickLoop() {
     state.activeExpiry = activeExpiry;
 
     const spotQuote = await kc.getQuote([NIFTY_INDEX_SYMBOL]);
-    const spotVal = Number(spotQuote?.[NIFTY_INDEX_SYMBOL]?.last_price || 0);
+    const qSpot = spotQuote?.[NIFTY_INDEX_SYMBOL] || {};
+    const spotVal = Number(qSpot.last_price || 0);
+    const prevClose = Number(qSpot.ohlc?.close || 0);
     if (spotVal > 0) {
       state.prevSpot = state.niftySpot;
       state.niftySpot = spotVal;
+      if (prevClose > 0) {
+        const diffPts = Number((spotVal - prevClose).toFixed(2));
+        const diffPct = Number(((diffPts / prevClose) * 100).toFixed(2));
+        state.spotDayChangePts = diffPts;
+        state.spotDayChangePct = diffPct;
+      }
+      if (Math.abs(spotVal - Number(spotMoveAnchor.spot || spotVal)) >= 6) {
+        spotMoveAnchor = { spot: spotVal, at: Date.now() };
+      }
     }
 
     const atm = Math.round(state.niftySpot / 50) * 50;

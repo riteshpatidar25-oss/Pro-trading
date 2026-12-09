@@ -284,35 +284,40 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-// Multi-factor trend: EMA(9/21) + VWAP + Recent 3-Candle Momentum
-function classifyTfTrend(candles) {
+// Tuned Multi-Factor Trend: Live Spot + EMA(9/21) + VWAP + 3-Candle Momentum
+function classifyTfTrend(candles, is15m = false, liveSpot = null) {
   if (!Array.isArray(candles) || candles.length < 22) return "NO DATA";
   const closes = candles.map(c => Number(c.close));
-  const e9 = calcEma(closes, 9);
-  const e21 = calcEma(closes, 21);
+  const currentPx = Number(liveSpot) > 0 ? Number(liveSpot) : closes[closes.length - 1];
+
+  // Blend live spot into the active series for real-time responsiveness
+  const liveSeries = [...closes.slice(0, -1), currentPx];
+  const e9 = calcEma(liveSeries, 9);
+  const e21 = calcEma(liveSeries, 21);
   if (e9 === null || e21 === null) return "NO DATA";
 
   const spread = e9 - e21;
-  const lastClose = closes[closes.length - 1];
+  const spreadThreshold = is15m ? 6.0 : 3.5;
   const vwap = calcSessionVwap(candles);
   const recent3 = candles.slice(-3);
 
   let greenCandles = 0;
   let redCandles = 0;
-  for (const c of recent3) {
+  for (let i = 0; i < recent3.length; i++) {
+    const c = recent3[i];
     const o = Number(c.open || c.close);
-    const cl = Number(c.close || 0);
+    const cl = i === recent3.length - 1 ? currentPx : Number(c.close || 0);
     if (cl > o) greenCandles++;
     else if (cl < o) redCandles++;
   }
 
-  const aboveVwap = vwap === null ? spread > 0 : lastClose >= vwap;
-  const belowVwap = vwap === null ? spread < 0 : lastClose <= vwap;
+  const aboveVwap = vwap === null ? spread > 0 : currentPx >= vwap;
+  const belowVwap = vwap === null ? spread < 0 : currentPx <= vwap;
 
-  if (spread >= 4 && aboveVwap && greenCandles >= redCandles) {
+  if (spread >= spreadThreshold && aboveVwap && greenCandles >= redCandles) {
     return "BULLISH";
   }
-  if (spread <= -4 && belowVwap && redCandles >= greenCandles) {
+  if (spread <= -spreadThreshold && belowVwap && redCandles >= greenCandles) {
     return "BEARISH";
   }
   return "SIDEWAYS";
@@ -341,9 +346,11 @@ function computeIndicatorsFromCandles(c5m, c15m) {
   }
 
   const closes = c5m.map(c => Number(c.close));
-  const lastClose = closes[closes.length - 1];
-  const ema9 = calcEma(closes, 9);
-  const ema21 = calcEma(closes, 21);
+  const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : closes[closes.length - 1];
+  const liveSeries = [...closes.slice(0, -1), liveSpot];
+
+  const ema9 = calcEma(liveSeries, 9);
+  const ema21 = calcEma(liveSeries, 21);
   const emaSpreadPts = ema9 !== null && ema21 !== null ? Number((ema9 - ema21).toFixed(1)) : null;
 
   const todayKey = getTodayIstKey();
@@ -351,14 +358,14 @@ function computeIndicatorsFromCandles(c5m, c15m) {
   const sessionBars = todayBars.length >= 3 ? todayBars : c5m.slice(-24);
 
   const sessionVwap = calcSessionVwap(c5m);
-  const vwapDiffPts = sessionVwap !== null ? Number((lastClose - sessionVwap).toFixed(1)) : null;
+  const vwapDiffPts = sessionVwap !== null ? Number((liveSpot - sessionVwap).toFixed(1)) : null;
 
   const orbBars = sessionBars.slice(0, 3);
   const orbHigh = Math.max(...orbBars.map(b => Number(b.high)));
   const orbLow = Math.min(...orbBars.map(b => Number(b.low)));
   let orbPts = 0;
-  if (lastClose > orbHigh) orbPts = Number((lastClose - orbHigh).toFixed(1));
-  else if (lastClose < orbLow) orbPts = Number((lastClose - orbLow).toFixed(1));
+  if (liveSpot > orbHigh) orbPts = Number((liveSpot - orbHigh).toFixed(1));
+  else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
 
   const adx14 = calcAdx(c5m, 14);
 
@@ -370,8 +377,8 @@ function computeIndicatorsFromCandles(c5m, c15m) {
     adx14,
     orbPts,
     trends: {
-      tf5m: classifyTfTrend(c5m),
-      tf15m: classifyTfTrend(c15m)
+      tf5m: classifyTfTrend(c5m, false, liveSpot),
+      tf15m: classifyTfTrend(c15m, true, liveSpot)
     },
     error: null
   };
@@ -379,7 +386,10 @@ function computeIndicatorsFromCandles(c5m, c15m) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 8000 && candleCache.data) return;
+  if (Date.now() - candleCache.fetchedAt < 8000 && candleCache.data) {
+    computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c15m);
+    return;
+  }
   try {
     const to = new Date();
     const from5m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);

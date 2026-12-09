@@ -58,7 +58,7 @@ const state = {
     vwapDiffPts: null,
     adx14: null,
     orbPts: null,
-    trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
+    trends: { tf5m: "NO DATA", tf15m: "NO DATA" },
     error: null
   },
   newsGuard: {
@@ -280,7 +280,7 @@ function getTodayIstKeyFromDate(d) {
   return `${p.year}-${p.month}-${p.day}`;
 }
 
-function computeIndicatorsFromCandles(c5m, c15m, c60m) {
+function computeIndicatorsFromCandles(c5m, c15m) {
   if (!Array.isArray(c5m) || c5m.length < 25) {
     state.indicators = {
       hasRealCandles: false,
@@ -289,7 +289,7 @@ function computeIndicatorsFromCandles(c5m, c15m, c60m) {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
-      trends: { tf5m: "NO DATA", tf15m: "NO DATA", tf1h: "NO DATA" },
+      trends: { tf5m: "NO DATA", tf15m: "NO DATA" },
       error: "Insufficient 5m historical candles"
     };
     return;
@@ -330,8 +330,7 @@ function computeIndicatorsFromCandles(c5m, c15m, c60m) {
     orbPts,
     trends: {
       tf5m: classifyTfTrend(c5m),
-      tf15m: classifyTfTrend(c15m),
-      tf1h: classifyTfTrend(c60m)
+      tf15m: classifyTfTrend(c15m)
     },
     error: null
   };
@@ -344,16 +343,14 @@ async function refreshCandlesIfNeeded() {
     const to = new Date();
     const from5m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);
     const from15m = new Date(to.getTime() - 8 * 24 * 60 * 60 * 1000);
-    const from60m = new Date(to.getTime() - 20 * 24 * 60 * 60 * 1000);
 
-    const [c5m, c15m, c60m] = await Promise.all([
+    const [c5m, c15m] = await Promise.all([
       kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to),
-      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "15minute", from15m, to),
-      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "60minute", from60m, to)
+      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "15minute", from15m, to)
     ]);
 
-    candleCache = { fetchedAt: Date.now(), data: { c5m, c15m, c60m } };
-    computeIndicatorsFromCandles(c5m, c15m, c60m);
+    candleCache = { fetchedAt: Date.now(), data: { c5m, c15m } };
+    computeIndicatorsFromCandles(c5m, c15m);
   } catch (err) {
     state.indicators.error = err && err.message ? err.message : "Historical candle permission error";
   }

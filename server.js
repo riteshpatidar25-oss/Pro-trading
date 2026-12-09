@@ -468,15 +468,16 @@ function getPerTradeBudgetCap() {
   return Math.max(0, Math.round(pool * allocRatio));
 }
 
+// Relaxed gaps (16 / 22 / 25 pts) so normal option pullback doesn't cut SL prematurely
 function resolveAutoTrailing(adx14, tf5m) {
   const trending5m = tf5m === "BULLISH" || tf5m === "BEARISH";
   if (typeof adx14 === "number" && adx14 >= 30 && trending5m) {
-    return { mode: "AGGRESSIVE", gap: 10 };
+    return { mode: "AGGRESSIVE", gap: 16 };
   }
   if (typeof adx14 === "number" && adx14 < 22) {
-    return { mode: "CONSERVATIVE", gap: 20 };
+    return { mode: "CONSERVATIVE", gap: 25 };
   }
-  return { mode: "NORMAL", gap: 15 };
+  return { mode: "NORMAL", gap: 22 };
 }
 
 function computeSmartLotsForStrike(ltp, lotSize) {
@@ -492,7 +493,6 @@ function computeSmartLotsForStrike(ltp, lotSize) {
   return { lots, qty: lots * ls, cost: Math.round(px * lots * ls) };
 }
 
-// Tracks option premium Higher High, VWAP, and rising Volume for CE & PE
 function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
   const px = Number(ltp || 0);
   const vol = Number(volume || 0);
@@ -534,7 +534,7 @@ function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
 
   const aboveVwap = px >= vwap;
   const volRising = vol > 0 && vol >= prev.lastVol;
-  const weakening = px < peak - 8 || (px < vwap - 3 && px < prev.lastLtp);
+  const weakening = px < peak - 12 || (px < vwap - 4 && px < prev.lastLtp);
 
   premiumTracker.set(symbol, {
     lastLtp: px,
@@ -605,8 +605,14 @@ function evaluateServerSetups() {
   ].filter(Boolean).length;
 
   const totalSteps = 8;
-  if (lockedSideAfterExit === "CE" && ceMet < totalSteps) lockedSideAfterExit = null;
-  if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
+  const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
+  const cooldownDone = lastTradeExitTimestamp === 0 || (Date.now() - lastTradeExitTimestamp) >= cooldownMs;
+  if (cooldownDone) {
+    lockedSideAfterExit = null;
+  } else {
+    if (lockedSideAfterExit === "CE" && ceMet < totalSteps) lockedSideAfterExit = null;
+    if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
+  }
 
   let choppyReasons = 0;
   if (adx14 === null || adx14 < 24) choppyReasons++;
@@ -841,7 +847,6 @@ async function closeActiveTradePosition(reason = "Manual Exit") {
   }
 }
 
-// Smart Exit System + Auto-Trailing SL
 async function manageOpenPosition() {
   const t = state.activeTrade;
   if (!t || isPositionActionBusy) return;
@@ -851,7 +856,6 @@ async function manageOpenPosition() {
     ? Number(t.direction === "PE" ? row.peLtp : row.ceLtp)
     : Number(t.ltp);
 
-  // 1. Data feed offline or position contract unconfirmed
   const feedStale = !state.connected || (lastTickChangeAt > 0 && (Date.now() - lastTickChangeAt) > 20000);
   if (feedStale || (state.optionChain && state.optionChain.length > 0 && (!row || liveLtp <= 0))) {
     try {
@@ -872,12 +876,12 @@ async function manageOpenPosition() {
 
   if (!t.costLocked && gainPts >= 12) {
     t.costLocked = true;
-    t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 2).toFixed(2)));
+    t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2)));
     pushAlert("TRAIL_SL", `Cost Locked on ${t.symbol} · SL moved to ₹${t.sl}`);
   }
 
   if (t.peakLtp > t.entryPrice + 10) {
-    const trailed = Number((t.peakLtp - Number(t.trailingGap || 15)).toFixed(2));
+    const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2));
     if (trailed > Number(t.sl)) {
       t.sl = trailed;
     }
@@ -893,7 +897,7 @@ async function manageOpenPosition() {
 
   const openedMs = t.openedAt ? Date.parse(t.openedAt) : 0;
   const ageSec = openedMs > 0 ? (Date.now() - openedMs) / 1000 : 999;
-  if (ageSec < 10) return;
+  if (ageSec < 12) return;
 
   const ind = state.indicators || {};
   const emaSpread = typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null;
@@ -902,49 +906,44 @@ async function manageOpenPosition() {
   const tf5m = ind.trends?.tf5m || "NO DATA";
   const ev = evaluateServerSetups();
 
-  // 2. EMA 9/21 cross in opposite direction
   if (emaSpread !== null) {
-    if (t.direction === "CE" && emaSpread < 0) {
+    if (t.direction === "CE" && emaSpread < -2) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bearish Cross"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && emaSpread > 0) {
+    if (t.direction === "PE" && emaSpread > 2) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bullish Cross"); } catch (_) {}
       return;
     }
   }
 
-  // 3. Spot VWAP cross back
   if (vwapDiff !== null) {
-    if (t.direction === "CE" && vwapDiff < -3) {
+    if (t.direction === "CE" && vwapDiff < -5) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Below VWAP"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && vwapDiff > 3) {
+    if (t.direction === "PE" && vwapDiff > 5) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Above VWAP"); } catch (_) {}
       return;
     }
   }
 
-  // 4. Opposite direction strong signal
-  if (t.direction === "CE" && ev.peMet >= 6 && (emaSpread === null || emaSpread <= -6)) {
+  if (t.direction === "CE" && ev.peMet >= 7 && (emaSpread === null || emaSpread <= -8)) {
     try { await closeActiveTradePosition("Smart Exit: Strong Opposite PE Signal"); } catch (_) {}
     return;
   }
-  if (t.direction === "PE" && ev.ceMet >= 6 && (emaSpread === null || emaSpread >= 6)) {
+  if (t.direction === "PE" && ev.ceMet >= 7 && (emaSpread === null || emaSpread >= 8)) {
     try { await closeActiveTradePosition("Smart Exit: Strong Opposite CE Signal"); } catch (_) {}
     return;
   }
 
-  // 5. Market suddenly sideways with weak ADX
-  if (tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 18 && gainPts < 6) {
+  if (tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 16 && gainPts < 4) {
     try { await closeActiveTradePosition("Smart Exit: Market Turned Sideways"); } catch (_) {}
     return;
   }
 
-  // 6. Option premium momentum faded after peak
   const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
-  if (t.peakLtp > t.entryPrice + 5 && t.ltp <= t.peakLtp - 9 && sideMom && sideMom.weakening) {
+  if (t.peakLtp > t.entryPrice + 8 && t.ltp <= t.peakLtp - 14 && sideMom && sideMom.weakening) {
     try { await closeActiveTradePosition("Smart Exit: Premium Momentum Faded"); } catch (_) {}
   }
 }

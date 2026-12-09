@@ -51,6 +51,10 @@ const state = {
   lotSize: DEFAULT_LOT_SIZE,
   activeExpiry: null,
   optionChain: [],
+  premiumMomentum: {
+    ce: { symbol: "", ltp: 0, vwap: 0, volume: 0, higherHigh: false, aboveVwap: false, volRising: false, strong: false, summary: "NO DATA" },
+    pe: { symbol: "", ltp: 0, vwap: 0, volume: 0, higherHigh: false, aboveVwap: false, volRising: false, strong: false, summary: "NO DATA" }
+  },
   indicators: {
     hasRealCandles: false,
     source: "NO_CANDLES",
@@ -80,6 +84,8 @@ let candleCache = { fetchedAt: 0, data: null };
 let marginCache = { fetchedAt: 0 };
 let lastTickChangeAt = 0;
 let prevChainSig = "";
+
+const premiumTracker = new Map();
 
 let lockedSideAfterExit = null;
 let lastTradeExitTimestamp = 0;
@@ -224,7 +230,6 @@ function calcEma(values, period) {
 
 function calcAdx(candles, period = 14) {
   if (!Array.isArray(candles) || candles.length < period * 2) return null;
-  // Use recent window so live intraday candle swings update ADX responsively
   const slice = candles.slice(-Math.max(period * 4, 60));
   const trs = [];
   const plusDms = [];
@@ -378,15 +383,12 @@ function computeIndicatorsFromCandles(c5m) {
   if (liveSpot > orbHigh) orbPts = Number((liveSpot - orbHigh).toFixed(1));
   else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
 
-  // Build updated candle array with live spot reflected on the active candle
   const liveCandlesForAdx = c5m.map((b, idx) => {
     if (idx !== c5m.length - 1) return b;
-    const h = Math.max(Number(b.high), liveSpot);
-    const l = Math.min(Number(b.low), liveSpot);
     return {
       ...b,
-      high: h,
-      low: l,
+      high: Math.max(Number(b.high), liveSpot),
+      low: Math.min(Number(b.low), liveSpot),
       close: liveSpot
     };
   });
@@ -490,6 +492,74 @@ function computeSmartLotsForStrike(ltp, lotSize) {
   return { lots, qty: lots * ls, cost: Math.round(px * lots * ls) };
 }
 
+// Tracks option premium Higher High, VWAP, and rising Volume for CE & PE
+function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
+  const px = Number(ltp || 0);
+  const vol = Number(volume || 0);
+  const vwap = Number(avgPrice) > 0 ? Number(avgPrice) : px;
+
+  if (!symbol || px <= 0) {
+    return {
+      symbol: symbol || "",
+      ltp: px,
+      vwap,
+      volume: vol,
+      higherHigh: false,
+      aboveVwap: false,
+      volRising: false,
+      weakening: false,
+      strong: false,
+      summary: "NO DATA"
+    };
+  }
+
+  const prev = premiumTracker.get(symbol) || {
+    lastLtp: px,
+    peakLtp: px,
+    prevPeakLtp: px,
+    lastVol: vol
+  };
+
+  let prevPeak = prev.prevPeakLtp;
+  let peak = prev.peakLtp;
+  let higherHigh = false;
+
+  if (px > peak) {
+    prevPeak = peak;
+    peak = px;
+    higherHigh = px >= prevPeak;
+  } else if (px >= prev.lastLtp && px >= peak * 0.995) {
+    higherHigh = true;
+  }
+
+  const aboveVwap = px >= vwap;
+  const volRising = vol > 0 && vol >= prev.lastVol;
+  const weakening = px < peak - 8 || (px < vwap - 3 && px < prev.lastLtp);
+
+  premiumTracker.set(symbol, {
+    lastLtp: px,
+    peakLtp: peak,
+    prevPeakLtp: prevPeak,
+    lastVol: Math.max(prev.lastVol, vol)
+  });
+
+  const strong = higherHigh && aboveVwap && (vol === 0 || volRising);
+  const summary = `HH:${higherHigh ? "✓" : "•"} · VWAP:${aboveVwap ? "✓" : "•"} · Vol:${volRising ? "↑" : "•"}`;
+
+  return {
+    symbol,
+    ltp: px,
+    vwap: Number(vwap.toFixed(2)),
+    volume: vol,
+    higherHigh,
+    aboveVwap,
+    volRising,
+    weakening,
+    strong,
+    summary
+  };
+}
+
 function evaluateServerSetups() {
   const ind = state.indicators;
   const trends = ind.trends || {};
@@ -507,6 +577,9 @@ function evaluateServerSetups() {
   const ceReady = Boolean(state.connected && atmRow && Number(atmRow.ceLtp || 0) > 0);
   const peReady = Boolean(state.connected && atmRow && Number(atmRow.peLtp || 0) > 0);
 
+  const ceMom = state.premiumMomentum?.ce || { strong: false };
+  const peMom = state.premiumMomentum?.pe || { strong: false };
+
   const tf5m = trends.tf5m || "NO DATA";
 
   const ceMet = [
@@ -517,7 +590,7 @@ function evaluateServerSetups() {
     pcr !== null && pcr >= 1.05,
     guardSafe,
     marketActive,
-    ceReady
+    ceReady && Boolean(ceMom.strong)
   ].filter(Boolean).length;
 
   const peMet = [
@@ -528,7 +601,7 @@ function evaluateServerSetups() {
     pcr !== null && pcr <= 0.95,
     guardSafe,
     marketActive,
-    peReady
+    peReady && Boolean(peMom.strong)
   ].filter(Boolean).length;
 
   const totalSteps = 8;
@@ -768,6 +841,7 @@ async function closeActiveTradePosition(reason = "Manual Exit") {
   }
 }
 
+// Smart Exit System + Auto-Trailing SL
 async function manageOpenPosition() {
   const t = state.activeTrade;
   if (!t || isPositionActionBusy) return;
@@ -776,6 +850,15 @@ async function manageOpenPosition() {
   const liveLtp = row
     ? Number(t.direction === "PE" ? row.peLtp : row.ceLtp)
     : Number(t.ltp);
+
+  // 1. Data feed offline or position contract unconfirmed
+  const feedStale = !state.connected || (lastTickChangeAt > 0 && (Date.now() - lastTickChangeAt) > 20000);
+  if (feedStale || (state.optionChain && state.optionChain.length > 0 && (!row || liveLtp <= 0))) {
+    try {
+      await closeActiveTradePosition("Smart Exit: Feed / Position Unconfirmed");
+    } catch (_) {}
+    return;
+  }
 
   if (liveLtp > 0) {
     t.ltp = liveLtp;
@@ -805,6 +888,64 @@ async function manageOpenPosition() {
     try {
       await closeActiveTradePosition(isProfitTrail ? "Trail SL Profit Lock Hit" : "SL Hit");
     } catch (_) {}
+    return;
+  }
+
+  const openedMs = t.openedAt ? Date.parse(t.openedAt) : 0;
+  const ageSec = openedMs > 0 ? (Date.now() - openedMs) / 1000 : 999;
+  if (ageSec < 10) return;
+
+  const ind = state.indicators || {};
+  const emaSpread = typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null;
+  const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
+  const adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
+  const tf5m = ind.trends?.tf5m || "NO DATA";
+  const ev = evaluateServerSetups();
+
+  // 2. EMA 9/21 cross in opposite direction
+  if (emaSpread !== null) {
+    if (t.direction === "CE" && emaSpread < 0) {
+      try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bearish Cross"); } catch (_) {}
+      return;
+    }
+    if (t.direction === "PE" && emaSpread > 0) {
+      try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bullish Cross"); } catch (_) {}
+      return;
+    }
+  }
+
+  // 3. Spot VWAP cross back
+  if (vwapDiff !== null) {
+    if (t.direction === "CE" && vwapDiff < -3) {
+      try { await closeActiveTradePosition("Smart Exit: Spot Crossed Below VWAP"); } catch (_) {}
+      return;
+    }
+    if (t.direction === "PE" && vwapDiff > 3) {
+      try { await closeActiveTradePosition("Smart Exit: Spot Crossed Above VWAP"); } catch (_) {}
+      return;
+    }
+  }
+
+  // 4. Opposite direction strong signal
+  if (t.direction === "CE" && ev.peMet >= 6 && (emaSpread === null || emaSpread <= -6)) {
+    try { await closeActiveTradePosition("Smart Exit: Strong Opposite PE Signal"); } catch (_) {}
+    return;
+  }
+  if (t.direction === "PE" && ev.ceMet >= 6 && (emaSpread === null || emaSpread >= 6)) {
+    try { await closeActiveTradePosition("Smart Exit: Strong Opposite CE Signal"); } catch (_) {}
+    return;
+  }
+
+  // 5. Market suddenly sideways with weak ADX
+  if (tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 18 && gainPts < 6) {
+    try { await closeActiveTradePosition("Smart Exit: Market Turned Sideways"); } catch (_) {}
+    return;
+  }
+
+  // 6. Option premium momentum faded after peak
+  const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
+  if (t.peakLtp > t.entryPrice + 5 && t.ltp <= t.peakLtp - 9 && sideMom && sideMom.weakening) {
+    try { await closeActiveTradePosition("Smart Exit: Premium Momentum Faded"); } catch (_) {}
   }
 }
 
@@ -879,6 +1020,10 @@ async function runMarketTickLoop() {
         peLotSize: Number(peInst?.lot_size || state.lotSize),
         ceLtp: Number(ceQ?.last_price || 0),
         peLtp: Number(peQ?.last_price || 0),
+        ceAvgPrice: Number(ceQ?.average_price || 0),
+        peAvgPrice: Number(peQ?.average_price || 0),
+        ceVolume: Number(ceQ?.volume || 0),
+        peVolume: Number(peQ?.volume || 0),
         callOiLakhs,
         putOiLakhs,
         pcr: rowPcr
@@ -886,6 +1031,41 @@ async function runMarketTickLoop() {
     });
 
     state.optionChain = rows;
+
+    const atmRow = rows.find(r => Number(r.strike) === atm) || null;
+    const ceMom = updateOptionPremiumMomentum(
+      atmRow?.ceSymbol || "",
+      atmRow?.ceLtp || 0,
+      atmRow?.ceAvgPrice || 0,
+      atmRow?.ceVolume || 0
+    );
+    const peMom = updateOptionPremiumMomentum(
+      atmRow?.peSymbol || "",
+      atmRow?.peLtp || 0,
+      atmRow?.peAvgPrice || 0,
+      atmRow?.peVolume || 0
+    );
+
+    if (state.activeTrade) {
+      const trRow = rows.find(r => r.ceSymbol === state.activeTrade.symbol || r.peSymbol === state.activeTrade.symbol);
+      if (trRow) {
+        const isPe = state.activeTrade.direction === "PE";
+        const trMom = updateOptionPremiumMomentum(
+          state.activeTrade.symbol,
+          isPe ? trRow.peLtp : trRow.ceLtp,
+          isPe ? trRow.peAvgPrice : trRow.ceAvgPrice,
+          isPe ? trRow.peVolume : trRow.ceVolume
+        );
+        if (isPe) state.premiumMomentum.pe = trMom;
+        else state.premiumMomentum.ce = trMom;
+      }
+    }
+
+    state.premiumMomentum = {
+      ce: state.activeTrade?.direction === "CE" ? state.premiumMomentum.ce : ceMom,
+      pe: state.activeTrade?.direction === "PE" ? state.premiumMomentum.pe : peMom
+    };
+
     const pcr = totalCallOi > 0 ? Number((totalPutOi / totalCallOi).toFixed(2)) : null;
     state.bigPlayer = {
       totalCallOiLakhs: Number((totalCallOi / 100000).toFixed(2)),

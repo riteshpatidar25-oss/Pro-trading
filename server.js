@@ -1,5 +1,7 @@
 const express = require("express");
 const cors = require("cors");
+const http = require("http");
+const https = require("https");
 const { KiteConnect } = require("kiteconnect");
 
 const app = express();
@@ -28,8 +30,8 @@ const WATCHLIST_STOCKS = [
 ];
 
 const config = {
-  mode: "PAPER",
-  autoTrading: false,
+  mode: process.env.TRADE_MODE === "LIVE" ? "LIVE" : "PAPER",
+  autoTrading: process.env.AUTO_TRADING === "true",
   manualEventBlock: false,
   trailingMode: "AUTO",
   maxAllocationPct: 25,
@@ -39,7 +41,8 @@ const config = {
   capital: 15000,
   apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
   apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
-  accessToken: process.env.KITE_ACCESS_TOKEN || ""
+  accessToken: process.env.KITE_ACCESS_TOKEN || "",
+  publicUrl: (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_SERVER_URL || "https://pro-trading-6.onrender.com").replace(/\/+$/, "")
 };
 
 const state = {
@@ -1192,12 +1195,25 @@ async function runMarketTickLoop() {
   }
 }
 
+function pingSelfDuringMarketHours() {
+  const p = getIstParts(new Date());
+  const hhmm = Number(p.hour) * 100 + Number(p.minute);
+  if (hhmm < 910 || hhmm > 1535) return;
+  const url = `${config.publicUrl}/ping`;
+  const client = url.startsWith("https://") ? https : http;
+  client.get(url, res => {
+    res.resume();
+  }).on("error", () => {});
+}
+
 async function handleKiteCallback(req, res) {
   const requestToken = String(req.query.request_token || "").trim();
   if (!requestToken) {
     return res.json({
       ok: true,
       service: "Ritesh Patidar Pro Fintech Sniper Server",
+      autoTrading: config.autoTrading,
+      mode: config.mode,
       time: new Date().toISOString()
     });
   }
@@ -1453,6 +1469,7 @@ app.get("/api/multibaggers", async (req, res) => {
 
 initKiteClient();
 setInterval(runMarketTickLoop, 2000);
+setInterval(pingSelfDuringMarketHours, 4 * 60 * 1000);
 
 app.listen(PORT, () => {
   console.log(`Ritesh Patidar Sniper Server running on port ${PORT}`);

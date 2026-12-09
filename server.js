@@ -230,11 +230,15 @@ function calcAdx(candles, period = 14) {
   for (let i = 1; i < candles.length; i++) {
     const cur = candles[i];
     const prev = candles[i - 1];
-    const upMove = cur.high - prev.high;
-    const downMove = prev.low - cur.low;
+    const upMove = Number(cur.high) - Number(prev.high);
+    const downMove = Number(prev.low) - Number(cur.low);
     plusDms.push(upMove > downMove && upMove > 0 ? upMove : 0);
     minusDms.push(downMove > upMove && downMove > 0 ? downMove : 0);
-    trs.push(Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close)));
+    trs.push(Math.max(
+      Number(cur.high) - Number(cur.low),
+      Math.abs(Number(cur.high) - Number(prev.close)),
+      Math.abs(Number(cur.low) - Number(prev.close))
+    ));
   }
   let atr = trs.slice(0, period).reduce((a, b) => a + b, 0);
   let pDm = plusDms.slice(0, period).reduce((a, b) => a + b, 0);
@@ -287,7 +291,6 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-// 5m Trend: Live Spot + EMA(9/21) + VWAP + 3-Candle Momentum
 function classify5mTrend(candles, liveSpot = null) {
   if (!Array.isArray(candles) || candles.length < 22) return "NO DATA";
   const closes = candles.map(c => Number(c.close));
@@ -361,7 +364,17 @@ function computeIndicatorsFromCandles(c5m) {
   if (liveSpot > orbHigh) orbPts = Number((liveSpot - orbHigh).toFixed(1));
   else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
 
-  const adx14 = calcAdx(c5m, 14);
+  // Include live spot in latest 5m candle for real-time ADX tracking
+  const liveCandlesForAdx = c5m.map((b, idx) => {
+    if (idx !== c5m.length - 1) return b;
+    return {
+      ...b,
+      high: Math.max(Number(b.high), liveSpot),
+      low: Math.min(Number(b.low), liveSpot),
+      close: liveSpot
+    };
+  });
+  const adx14 = calcAdx(liveCandlesForAdx, 14);
 
   state.indicators = {
     hasRealCandles: true,
@@ -379,13 +392,13 @@ function computeIndicatorsFromCandles(c5m) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 8000 && candleCache.data) {
+  if (Date.now() - candleCache.fetchedAt < 5000 && candleCache.data) {
     computeIndicatorsFromCandles(candleCache.data.c5m);
     return;
   }
   try {
     const to = new Date();
-    const from5m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);
+    const from5m = new Date(to.getTime() - 10 * 24 * 60 * 60 * 1000);
     const c5m = await kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to);
 
     candleCache = { fetchedAt: Date.now(), data: { c5m } };

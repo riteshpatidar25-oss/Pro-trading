@@ -58,7 +58,7 @@ const state = {
     vwapDiffPts: null,
     adx14: null,
     orbPts: null,
-    trends: { tf5m: "NO DATA", tf15m: "NO DATA" },
+    trends: { tf5m: "NO DATA" },
     error: null
   },
   newsGuard: {
@@ -209,11 +209,7 @@ function evaluateNewsAndTimeGuard() {
     state.newsGuard = { status: "TIME LOCK", safe: false, reason: "Outside safe 09:20–15:15 IST execution window" };
     return;
   }
-  if (hhmm >= 955 && hhmm <= 1015) {
-    state.newsGuard = { status: "EVENT GUARD", safe: false, reason: "RBI / MPC Volatility Window (09:55–10:15 IST)" };
-    return;
-  }
-  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear — no event block" };
+  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear — manual event control active" };
 }
 
 function calcEma(values, period) {
@@ -261,6 +257,13 @@ function calcAdx(candles, period = 14) {
   return Number(adx.toFixed(1));
 }
 
+function getTodayIstKeyFromDate(d) {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return "";
+  const p = getIstParts(dt);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
 function calcSessionVwap(candles) {
   if (!Array.isArray(candles) || !candles.length) return null;
   const todayKey = getTodayIstKey();
@@ -284,20 +287,18 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-// Tuned Multi-Factor Trend: Live Spot + EMA(9/21) + VWAP + 3-Candle Momentum
-function classifyTfTrend(candles, is15m = false, liveSpot = null) {
+// 5m Trend: Live Spot + EMA(9/21) + VWAP + 3-Candle Momentum
+function classify5mTrend(candles, liveSpot = null) {
   if (!Array.isArray(candles) || candles.length < 22) return "NO DATA";
   const closes = candles.map(c => Number(c.close));
   const currentPx = Number(liveSpot) > 0 ? Number(liveSpot) : closes[closes.length - 1];
 
-  // Blend live spot into the active series for real-time responsiveness
   const liveSeries = [...closes.slice(0, -1), currentPx];
   const e9 = calcEma(liveSeries, 9);
   const e21 = calcEma(liveSeries, 21);
   if (e9 === null || e21 === null) return "NO DATA";
 
   const spread = e9 - e21;
-  const spreadThreshold = is15m ? 6.0 : 3.5;
   const vwap = calcSessionVwap(candles);
   const recent3 = candles.slice(-3);
 
@@ -314,23 +315,16 @@ function classifyTfTrend(candles, is15m = false, liveSpot = null) {
   const aboveVwap = vwap === null ? spread > 0 : currentPx >= vwap;
   const belowVwap = vwap === null ? spread < 0 : currentPx <= vwap;
 
-  if (spread >= spreadThreshold && aboveVwap && greenCandles >= redCandles) {
+  if (spread >= 3.5 && aboveVwap && greenCandles >= redCandles) {
     return "BULLISH";
   }
-  if (spread <= -spreadThreshold && belowVwap && redCandles >= greenCandles) {
+  if (spread <= -3.5 && belowVwap && redCandles >= greenCandles) {
     return "BEARISH";
   }
   return "SIDEWAYS";
 }
 
-function getTodayIstKeyFromDate(d) {
-  const dt = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(dt.getTime())) return "";
-  const p = getIstParts(dt);
-  return `${p.year}-${p.month}-${p.day}`;
-}
-
-function computeIndicatorsFromCandles(c5m, c15m) {
+function computeIndicatorsFromCandles(c5m) {
   if (!Array.isArray(c5m) || c5m.length < 25) {
     state.indicators = {
       hasRealCandles: false,
@@ -339,7 +333,7 @@ function computeIndicatorsFromCandles(c5m, c15m) {
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
-      trends: { tf5m: "NO DATA", tf15m: "NO DATA" },
+      trends: { tf5m: "NO DATA" },
       error: "Insufficient 5m historical candles"
     };
     return;
@@ -377,8 +371,7 @@ function computeIndicatorsFromCandles(c5m, c15m) {
     adx14,
     orbPts,
     trends: {
-      tf5m: classifyTfTrend(c5m, false, liveSpot),
-      tf15m: classifyTfTrend(c15m, true, liveSpot)
+      tf5m: classify5mTrend(c5m, liveSpot)
     },
     error: null
   };
@@ -387,21 +380,16 @@ function computeIndicatorsFromCandles(c5m, c15m) {
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
   if (Date.now() - candleCache.fetchedAt < 8000 && candleCache.data) {
-    computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c15m);
+    computeIndicatorsFromCandles(candleCache.data.c5m);
     return;
   }
   try {
     const to = new Date();
     const from5m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);
-    const from15m = new Date(to.getTime() - 8 * 24 * 60 * 60 * 1000);
+    const c5m = await kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to);
 
-    const [c5m, c15m] = await Promise.all([
-      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to),
-      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "15minute", from15m, to)
-    ]);
-
-    candleCache = { fetchedAt: Date.now(), data: { c5m, c15m } };
-    computeIndicatorsFromCandles(c5m, c15m);
+    candleCache = { fetchedAt: Date.now(), data: { c5m } };
+    computeIndicatorsFromCandles(c5m);
   } catch (err) {
     state.indicators.error = err && err.message ? err.message : "Historical candle permission error";
   }
@@ -449,9 +437,9 @@ function getPerTradeBudgetCap() {
   return Math.max(0, Math.round(pool * allocRatio));
 }
 
-function resolveAutoTrailing(adx14, tf5m, tf15m) {
-  const aligned = (tf5m === "BULLISH" && tf15m === "BULLISH") || (tf5m === "BEARISH" && tf15m === "BEARISH");
-  if (typeof adx14 === "number" && adx14 >= 30 && aligned) {
+function resolveAutoTrailing(adx14, tf5m) {
+  const trending5m = tf5m === "BULLISH" || tf5m === "BEARISH";
+  if (typeof adx14 === "number" && adx14 >= 30 && trending5m) {
     return { mode: "AGGRESSIVE", gap: 10 };
   }
   if (typeof adx14 === "number" && adx14 < 22) {
@@ -491,8 +479,6 @@ function evaluateServerSetups() {
   const peReady = Boolean(state.connected && atmRow && Number(atmRow.peLtp || 0) > 0);
 
   const tf5m = trends.tf5m || "NO DATA";
-  const tf15m = trends.tf15m || "NO DATA";
-  const tfConflict = (tf5m === "BULLISH" && tf15m === "BEARISH") || (tf5m === "BEARISH" && tf15m === "BULLISH");
 
   const ceMet = [
     emaSpread !== null && emaSpread >= 8,
@@ -502,7 +488,7 @@ function evaluateServerSetups() {
     pcr !== null && pcr >= 1.05,
     guardSafe,
     marketActive,
-    ceReady && !tfConflict
+    ceReady
   ].filter(Boolean).length;
 
   const peMet = [
@@ -513,7 +499,7 @@ function evaluateServerSetups() {
     pcr !== null && pcr <= 0.95,
     guardSafe,
     marketActive,
-    peReady && !tfConflict
+    peReady
   ].filter(Boolean).length;
 
   const totalSteps = 8;
@@ -525,18 +511,16 @@ function evaluateServerSetups() {
   if (emaSpread === null || Math.abs(emaSpread) < 10) choppyReasons++;
   if (vwapDiff === null || Math.abs(vwapDiff) < 12) choppyReasons++;
   if (orbPts === null || Math.abs(orbPts) < 20) choppyReasons++;
-  if (tf5m === "SIDEWAYS" || tf15m === "SIDEWAYS") choppyReasons++;
+  if (tf5m === "SIDEWAYS") choppyReasons++;
 
   return {
     totalSteps,
-    tfConflict,
     marketActive,
     ceMet,
     peMet,
     isChoppy: choppyReasons >= 2,
     adx14,
-    tf5m,
-    tf15m
+    tf5m
   };
 }
 
@@ -633,7 +617,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     }
 
     const ev = evaluateServerSetups();
-    const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m, ev.tf15m);
+    const autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m);
     const smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize);
     const maxMarginLots = Math.max(1, Math.floor(poolBudget / (picked.ltp * picked.lotSize)));
     const reqLots = Number(preferredLots) > 0 ? Math.max(1, Math.round(Number(preferredLots))) : smart.lots;
@@ -905,7 +889,6 @@ async function runMarketTickLoop() {
     if (
       config.autoTrading &&
       !config.manualEventBlock &&
-      !ev.tfConflict &&
       ev.marketActive &&
       !state.activeTrade &&
       !isServerAutoOrderBusy &&

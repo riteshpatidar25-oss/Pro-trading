@@ -224,26 +224,34 @@ function calcEma(values, period) {
 
 function calcAdx(candles, period = 14) {
   if (!Array.isArray(candles) || candles.length < period * 2) return null;
+  // Use recent window so live intraday candle swings update ADX responsively
+  const slice = candles.slice(-Math.max(period * 4, 60));
   const trs = [];
   const plusDms = [];
   const minusDms = [];
-  for (let i = 1; i < candles.length; i++) {
-    const cur = candles[i];
-    const prev = candles[i - 1];
-    const upMove = Number(cur.high) - Number(prev.high);
-    const downMove = Number(prev.low) - Number(cur.low);
+
+  for (let i = 1; i < slice.length; i++) {
+    const cur = slice[i];
+    const prev = slice[i - 1];
+    const high = Number(cur.high);
+    const low = Number(cur.low);
+    const close = Number(cur.close);
+    const prevHigh = Number(prev.high);
+    const prevLow = Number(prev.low);
+    const prevClose = Number(prev.close);
+
+    const upMove = high - prevHigh;
+    const downMove = prevLow - low;
     plusDms.push(upMove > downMove && upMove > 0 ? upMove : 0);
     minusDms.push(downMove > upMove && downMove > 0 ? downMove : 0);
-    trs.push(Math.max(
-      Number(cur.high) - Number(cur.low),
-      Math.abs(Number(cur.high) - Number(prev.close)),
-      Math.abs(Number(cur.low) - Number(prev.close))
-    ));
+    trs.push(Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose)));
   }
+
   let atr = trs.slice(0, period).reduce((a, b) => a + b, 0);
   let pDm = plusDms.slice(0, period).reduce((a, b) => a + b, 0);
   let mDm = minusDms.slice(0, period).reduce((a, b) => a + b, 0);
   const dxs = [];
+
   for (let i = period; i < trs.length; i++) {
     atr = atr - atr / period + trs[i];
     pDm = pDm - pDm / period + plusDms[i];
@@ -253,7 +261,13 @@ function calcAdx(candles, period = 14) {
     const sum = pDi + mDi;
     dxs.push(sum > 0 ? (Math.abs(pDi - mDi) / sum) * 100 : 0);
   }
-  if (dxs.length < period) return null;
+
+  if (!dxs.length) return null;
+  if (dxs.length < period) {
+    const avg = dxs.reduce((a, b) => a + b, 0) / dxs.length;
+    return Number(avg.toFixed(1));
+  }
+
   let adx = dxs.slice(0, period).reduce((a, b) => a + b, 0) / period;
   for (let i = period; i < dxs.length; i++) {
     adx = (adx * (period - 1) + dxs[i]) / period;
@@ -364,13 +378,15 @@ function computeIndicatorsFromCandles(c5m) {
   if (liveSpot > orbHigh) orbPts = Number((liveSpot - orbHigh).toFixed(1));
   else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
 
-  // Include live spot in latest 5m candle for real-time ADX tracking
+  // Build updated candle array with live spot reflected on the active candle
   const liveCandlesForAdx = c5m.map((b, idx) => {
     if (idx !== c5m.length - 1) return b;
+    const h = Math.max(Number(b.high), liveSpot);
+    const l = Math.min(Number(b.low), liveSpot);
     return {
       ...b,
-      high: Math.max(Number(b.high), liveSpot),
-      low: Math.min(Number(b.low), liveSpot),
+      high: h,
+      low: l,
       close: liveSpot
     };
   });
@@ -384,7 +400,7 @@ function computeIndicatorsFromCandles(c5m) {
     adx14,
     orbPts,
     trends: {
-      tf5m: classify5mTrend(c5m, liveSpot)
+      tf5m: classify5mTrend(liveCandlesForAdx, liveSpot)
     },
     error: null
   };
@@ -392,13 +408,13 @@ function computeIndicatorsFromCandles(c5m) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 5000 && candleCache.data) {
+  if (Date.now() - candleCache.fetchedAt < 2000 && candleCache.data) {
     computeIndicatorsFromCandles(candleCache.data.c5m);
     return;
   }
   try {
     const to = new Date();
-    const from5m = new Date(to.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const from5m = new Date(to.getTime() - 6 * 24 * 60 * 60 * 1000);
     const c5m = await kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to);
 
     candleCache = { fetchedAt: Date.now(), data: { c5m } };

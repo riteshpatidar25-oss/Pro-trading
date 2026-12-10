@@ -505,10 +505,10 @@ function getPerTradeBudgetCap() {
 
 function resolveAutoTrailing(adx14, tf5m) {
   const trending5m = tf5m === "BULLISH" || tf5m === "BEARISH";
-  if (typeof adx14 === "number" && adx14 >= 30 && trending5m) {
-    return { mode: "AGGRESSIVE", gap: 16 };
+  if (typeof adx14 === "number" && adx14 >= 28 && trending5m) {
+    return { mode: "AGGRESSIVE", gap: 18 };
   }
-  if (typeof adx14 === "number" && adx14 < 22) {
+  if (typeof adx14 === "number" && adx14 < 18) {
     return { mode: "CONSERVATIVE", gap: 25 };
   }
   return { mode: "NORMAL", gap: 22 };
@@ -568,7 +568,7 @@ function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
 
   const aboveVwap = px >= vwap;
   const volRising = vol > 0 && vol >= prev.lastVol;
-  const weakening = px < peak - 12 || (px < vwap - 4 && px < prev.lastLtp);
+  const weakening = px < peak - 14 || (px < vwap - 5 && px < prev.lastLtp);
 
   premiumTracker.set(symbol, {
     lastLtp: px,
@@ -618,26 +618,26 @@ function evaluateServerSetups() {
 
   const tf5m = trends.tf5m || "NO DATA";
 
-  const ceNotStretched = overExt <= 45;
-  const peNotStretched = overExt >= -45;
+  const ceNotStretched = overExt <= 55;
+  const peNotStretched = overExt >= -55;
 
   const ceMet = [
-    emaSpread !== null && emaSpread >= 8 && ceNotStretched,
-    orbPts !== null && orbPts >= 20,
-    adx14 !== null && adx14 >= 22,
-    vwapDiff !== null && vwapDiff >= 10 && closedDir === "BULLISH",
-    pcr !== null && pcr >= 1.05,
+    emaSpread !== null && emaSpread >= 6 && ceNotStretched,
+    orbPts !== null && orbPts >= 15,
+    adx14 !== null && adx14 >= 18,
+    vwapDiff !== null && vwapDiff >= 8 && closedDir === "BULLISH",
+    pcr !== null && pcr >= 1.0,
     guardSafe,
     marketActive,
     ceReady && Boolean(ceMom.strong)
   ].filter(Boolean).length;
 
   const peMet = [
-    emaSpread !== null && emaSpread <= -8 && peNotStretched,
-    orbPts !== null && orbPts <= -20,
-    adx14 !== null && adx14 >= 22,
-    vwapDiff !== null && vwapDiff <= -10 && closedDir === "BEARISH",
-    pcr !== null && pcr <= 0.95,
+    emaSpread !== null && emaSpread <= -6 && peNotStretched,
+    orbPts !== null && orbPts <= -15,
+    adx14 !== null && adx14 >= 18,
+    vwapDiff !== null && vwapDiff <= -8 && closedDir === "BEARISH",
+    pcr !== null && pcr <= 1.0,
     guardSafe,
     marketActive,
     peReady && Boolean(peMom.strong)
@@ -653,19 +653,15 @@ function evaluateServerSetups() {
     if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
   }
 
-  let choppyReasons = 0;
-  if (adx14 === null || adx14 < 24) choppyReasons++;
-  if (emaSpread === null || Math.abs(emaSpread) < 10) choppyReasons++;
-  if (vwapDiff === null || Math.abs(vwapDiff) < 12) choppyReasons++;
-  if (orbPts === null || Math.abs(orbPts) < 20) choppyReasons++;
-  if (tf5m === "SIDEWAYS") choppyReasons++;
+  // Relaxed choppy check so real trending moves like 138 -> 160 are not falsely blocked
+  const isChoppy = tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 16 && closedDir === "NEUTRAL";
 
   return {
     totalSteps,
     marketActive,
     ceMet,
     peMet,
-    isChoppy: choppyReasons >= 2,
+    isChoppy,
     adx14,
     tf5m
   };
@@ -951,8 +947,8 @@ async function manageOpenPosition() {
 
   const spotStagnantSec = (Date.now() - spotMoveAnchor.at) / 1000;
   const spotRangeMove = Math.abs(Number(state.niftySpot) - Number(spotMoveAnchor.spot || state.niftySpot));
-  const bleedingPremium = t.ltp < Number(t.peakLtp || t.entryPrice) - 4 && t.ltp <= t.entryPrice - 2;
-  if (ageSec >= 90 && spotStagnantSec >= 60 && spotRangeMove < 6 && bleedingPremium && (tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 22))) {
+  const bleedingPremium = t.ltp < Number(t.peakLtp || t.entryPrice) - 8 && t.ltp <= t.entryPrice - 10;
+  if (ageSec >= 300 && spotStagnantSec >= 240 && spotRangeMove < 5 && bleedingPremium && tf5m === "SIDEWAYS") {
     try {
       await closeActiveTradePosition("Smart Exit: Timepass Premium Decay");
     } catch (_) {}
@@ -960,22 +956,22 @@ async function manageOpenPosition() {
   }
 
   if (emaSpread !== null) {
-    if (t.direction === "CE" && emaSpread < -2) {
+    if (t.direction === "CE" && emaSpread < -4) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bearish Cross"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && emaSpread > 2) {
+    if (t.direction === "PE" && emaSpread > 4) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bullish Cross"); } catch (_) {}
       return;
     }
   }
 
   if (vwapDiff !== null) {
-    if (t.direction === "CE" && vwapDiff < -5) {
+    if (t.direction === "CE" && vwapDiff < -8) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Below VWAP"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && vwapDiff > 5) {
+    if (t.direction === "PE" && vwapDiff > 8) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Above VWAP"); } catch (_) {}
       return;
     }
@@ -990,13 +986,8 @@ async function manageOpenPosition() {
     return;
   }
 
-  if (tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 16 && gainPts < 4) {
-    try { await closeActiveTradePosition("Smart Exit: Market Turned Sideways"); } catch (_) {}
-    return;
-  }
-
   const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
-  if (t.peakLtp > t.entryPrice + 8 && t.ltp <= t.peakLtp - 14 && sideMom && sideMom.weakening) {
+  if (t.peakLtp > t.entryPrice + 14 && t.ltp <= t.peakLtp - 16 && sideMom && sideMom.weakening) {
     try { await closeActiveTradePosition("Smart Exit: Premium Momentum Faded"); } catch (_) {}
   }
 }

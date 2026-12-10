@@ -355,13 +355,23 @@ function classify5mTrend(candles, liveSpot = null) {
   return "SIDEWAYS";
 }
 
-function getLastClosedCandleDirection(candles) {
+function getEffective5mFlow(candles, liveSpot) {
   if (!Array.isArray(candles) || candles.length < 2) return "NEUTRAL";
-  const prevClosed = candles[candles.length - 2];
-  const o = Number(prevClosed.open || prevClosed.close);
-  const cl = Number(prevClosed.close || 0);
-  if (cl > o) return "BULLISH";
-  if (cl < o) return "BEARISH";
+  const lastBar = candles[candles.length - 1];
+  const prevBar = candles[candles.length - 2];
+
+  const curOpen = Number(lastBar.open || lastBar.close || 0);
+  const curPx = Number(liveSpot) > 0 ? Number(liveSpot) : Number(lastBar.close || 0);
+
+  if (curOpen > 0 && curPx > 0) {
+    if (curPx < curOpen - 2) return "BEARISH";
+    if (curPx > curOpen + 2) return "BULLISH";
+  }
+
+  const pOpen = Number(prevBar.open || prevBar.close || 0);
+  const pClose = Number(prevBar.close || 0);
+  if (pClose > pOpen) return "BULLISH";
+  if (pClose < pOpen) return "BEARISH";
   return "NEUTRAL";
 }
 
@@ -390,7 +400,7 @@ function computeIndicatorsFromCandles(c5m) {
   const ema21 = calcEma(liveSeries, 21);
   const emaSpreadPts = ema9 !== null && ema21 !== null ? Number((ema9 - ema21).toFixed(1)) : null;
   const spotOverExtensionPts = ema9 !== null ? Number((liveSpot - ema9).toFixed(1)) : 0;
-  const lastClosedCandleDir = getLastClosedCandleDirection(c5m);
+  const lastClosedCandleDir = getEffective5mFlow(c5m, liveSpot);
 
   const todayKey = getTodayIstKey();
   const todayBars = c5m.filter(c => getTodayIstKeyFromDate(c.date) === todayKey);
@@ -435,7 +445,7 @@ function computeIndicatorsFromCandles(c5m) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 2000 && candleCache.data) {
+  if (Date.now() - candleCache.fetchedAt < 1000 && candleCache.data) {
     computeIndicatorsFromCandles(candleCache.data.c5m);
     return;
   }

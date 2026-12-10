@@ -64,12 +64,13 @@ const state = {
     hasRealCandles: false,
     source: "NO_CANDLES",
     emaSpreadPts: null,
+    ema3mSpreadPts: null,
     vwapDiffPts: null,
     adx14: null,
     orbPts: null,
     lastClosedCandleDir: "NEUTRAL",
     spotOverExtensionPts: 0,
-    trends: { tf5m: "NO DATA" },
+    trends: { tf5m: "NO DATA", tf3m: "NO DATA" },
     error: null
   },
   newsGuard: {
@@ -223,7 +224,7 @@ function evaluateNewsAndTimeGuard() {
     state.newsGuard = { status: "TIME LOCK", safe: false, reason: "Outside safe 09:20–15:25 IST execution window" };
     return;
   }
-  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear (09:20–15:25 IST) — manual event control active" };
+  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear (09:20–15:25 IST) — 3m entry + 5m trend active" };
 }
 
 function calcEma(values, period) {
@@ -318,17 +319,17 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-function classify5mTrend(candles, liveSpot = null) {
-  if (!Array.isArray(candles) || candles.length < 22) return "NO DATA";
+function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 2.5) {
+  if (!Array.isArray(candles) || candles.length < 22) return { trend: "NO DATA", spread: null, ema9: null };
   const closes = candles.map(c => Number(c.close));
   const currentPx = Number(liveSpot) > 0 ? Number(liveSpot) : closes[closes.length - 1];
 
   const liveSeries = [...closes.slice(0, -1), currentPx];
   const e9 = calcEma(liveSeries, 9);
   const e21 = calcEma(liveSeries, 21);
-  if (e9 === null || e21 === null) return "NO DATA";
+  if (e9 === null || e21 === null) return { trend: "NO DATA", spread: null, ema9: null };
 
-  const spread = e9 - e21;
+  const spread = Number((e9 - e21).toFixed(1));
   const vwap = calcSessionVwap(candles);
   const recent3 = candles.slice(-3);
 
@@ -345,13 +346,14 @@ function classify5mTrend(candles, liveSpot = null) {
   const aboveVwap = vwap === null ? spread > 0 : currentPx >= vwap;
   const belowVwap = vwap === null ? spread < 0 : currentPx <= vwap;
 
-  if (spread >= 2.5 && aboveVwap && greenCandles >= 1) {
-    return "BULLISH";
+  let trend = "SIDEWAYS";
+  if (spread >= minSpread && aboveVwap && greenCandles >= 1) {
+    trend = "BULLISH";
+  } else if (spread <= -minSpread && belowVwap && redCandles >= 1) {
+    trend = "BEARISH";
   }
-  if (spread <= -2.5 && belowVwap && redCandles >= 1) {
-    return "BEARISH";
-  }
-  return "SIDEWAYS";
+
+  return { trend, spread, ema9: e9 };
 }
 
 function getEffective5mFlow(candles, liveSpot) {
@@ -374,31 +376,34 @@ function getEffective5mFlow(candles, liveSpot) {
   return "NEUTRAL";
 }
 
-function computeIndicatorsFromCandles(c5m) {
+function computeIndicatorsFromCandles(c5m, c3m = null) {
   if (!Array.isArray(c5m) || c5m.length < 25) {
     state.indicators = {
       hasRealCandles: false,
       source: "NO_CANDLES",
       emaSpreadPts: null,
+      ema3mSpreadPts: null,
       vwapDiffPts: null,
       adx14: null,
       orbPts: null,
       lastClosedCandleDir: "NEUTRAL",
       spotOverExtensionPts: 0,
-      trends: { tf5m: "NO DATA" },
+      trends: { tf5m: "NO DATA", tf3m: "NO DATA" },
       error: "Insufficient 5m historical candles"
     };
     return;
   }
 
-  const closes = c5m.map(c => Number(c.close));
-  const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : closes[closes.length - 1];
-  const liveSeries = [...closes.slice(0, -1), liveSpot];
+  const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : Number(c5m[c5m.length - 1].close);
+  const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 2.5);
+  const tf3mRes = Array.isArray(c3m) && c3m.length >= 22
+    ? classifyTfEmaTrend(c3m, liveSpot, 2.0)
+    : tf5mRes;
 
-  const ema9 = calcEma(liveSeries, 9);
-  const ema21 = calcEma(liveSeries, 21);
-  const emaSpreadPts = ema9 !== null && ema21 !== null ? Number((ema9 - ema21).toFixed(1)) : null;
-  const spotOverExtensionPts = ema9 !== null ? Number((liveSpot - ema9).toFixed(1)) : 0;
+  const emaSpreadPts = tf5mRes.spread;
+  const ema3mSpreadPts = tf3mRes.spread !== null ? tf3mRes.spread : emaSpreadPts;
+  const anchorEma9 = tf3mRes.ema9 !== null ? tf3mRes.ema9 : tf5mRes.ema9;
+  const spotOverExtensionPts = anchorEma9 !== null ? Number((liveSpot - anchorEma9).toFixed(1)) : 0;
   const lastClosedCandleDir = getEffective5mFlow(c5m, liveSpot);
 
   const todayKey = getTodayIstKey();
@@ -430,13 +435,15 @@ function computeIndicatorsFromCandles(c5m) {
     hasRealCandles: true,
     source: "KITE_HISTORICAL",
     emaSpreadPts,
+    ema3mSpreadPts,
     vwapDiffPts,
     adx14,
     orbPts,
     lastClosedCandleDir,
     spotOverExtensionPts,
     trends: {
-      tf5m: classify5mTrend(liveCandlesForAdx, liveSpot)
+      tf5m: tf5mRes.trend,
+      tf3m: tf3mRes.trend
     },
     error: null
   };
@@ -445,16 +452,20 @@ function computeIndicatorsFromCandles(c5m) {
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
   if (Date.now() - candleCache.fetchedAt < 1000 && candleCache.data) {
-    computeIndicatorsFromCandles(candleCache.data.c5m);
+    computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c3m);
     return;
   }
   try {
     const to = new Date();
     const from5m = new Date(to.getTime() - 6 * 24 * 60 * 60 * 1000);
-    const c5m = await kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to);
+    const from3m = new Date(to.getTime() - 4 * 24 * 60 * 60 * 1000);
+    const [c5m, c3m] = await Promise.all([
+      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to),
+      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "3minute", from3m, to).catch(() => null)
+    ]);
 
-    candleCache = { fetchedAt: Date.now(), data: { c5m } };
-    computeIndicatorsFromCandles(c5m);
+    candleCache = { fetchedAt: Date.now(), data: { c5m, c3m } };
+    computeIndicatorsFromCandles(c5m, c3m);
   } catch (err) {
     state.indicators.error = err && err.message ? err.message : "Historical candle permission error";
   }
@@ -597,7 +608,9 @@ function evaluateServerSetups() {
   const ind = state.indicators;
   const trends = ind.trends || {};
   const hasReal = Boolean(state.connected && ind.hasRealCandles);
-  const emaSpread = hasReal && typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null;
+  const emaSpread3m = hasReal && typeof ind.ema3mSpreadPts === "number"
+    ? ind.ema3mSpreadPts
+    : (hasReal && typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null);
   const vwapDiff = hasReal && typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
   const adx14 = hasReal && typeof ind.adx14 === "number" ? ind.adx14 : null;
   const orbPts = hasReal && typeof ind.orbPts === "number" ? ind.orbPts : null;
@@ -616,12 +629,14 @@ function evaluateServerSetups() {
   const peMom = state.premiumMomentum?.pe || { strong: false };
 
   const tf5m = trends.tf5m || "NO DATA";
+  const tf5mNotBearish = tf5m !== "BEARISH";
+  const tf5mNotBullish = tf5m !== "BULLISH";
 
   const ceNotStretched = overExt <= 250;
   const peNotStretched = overExt >= -250;
 
   const ceMet = [
-    emaSpread !== null && emaSpread >= 5 && ceNotStretched,
+    emaSpread3m !== null && emaSpread3m >= 4 && ceNotStretched && tf5mNotBearish,
     orbPts !== null && orbPts >= 15,
     adx14 !== null && adx14 >= 18,
     vwapDiff !== null && vwapDiff >= 8 && closedDir === "BULLISH",
@@ -632,7 +647,7 @@ function evaluateServerSetups() {
   ].filter(Boolean).length;
 
   const peMet = [
-    emaSpread !== null && emaSpread <= -5 && peNotStretched,
+    emaSpread3m !== null && emaSpread3m <= -4 && peNotStretched && tf5mNotBullish,
     orbPts !== null && orbPts <= -15,
     adx14 !== null && adx14 >= 18,
     vwapDiff !== null && vwapDiff <= -8 && closedDir === "BEARISH",

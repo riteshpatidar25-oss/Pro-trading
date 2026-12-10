@@ -219,11 +219,11 @@ function evaluateNewsAndTimeGuard() {
   }
   const p = getIstParts(new Date());
   const hhmm = Number(p.hour) * 100 + Number(p.minute);
-  if (hhmm < 920 || hhmm > 1515) {
-    state.newsGuard = { status: "TIME LOCK", safe: false, reason: "Outside safe 09:20–15:15 IST execution window" };
+  if (hhmm < 920 || hhmm > 1525) {
+    state.newsGuard = { status: "TIME LOCK", safe: false, reason: "Outside safe 09:20–15:25 IST execution window" };
     return;
   }
-  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear — manual event control active" };
+  state.newsGuard = { status: "SAFE", safe: true, reason: "Market hours clear (09:20–15:25 IST) — manual event control active" };
 }
 
 function calcEma(values, period) {
@@ -884,7 +884,6 @@ async function closeActiveTradePosition(reason = "Manual Exit") {
   }
 }
 
-// Exit only on Cost Lock, Trailing SL, Initial SL, or Feed/Position safety check
 async function manageOpenPosition() {
   const t = state.activeTrade;
   if (!t || isPositionActionBusy) return;

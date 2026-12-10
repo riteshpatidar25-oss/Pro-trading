@@ -346,10 +346,10 @@ function classify5mTrend(candles, liveSpot = null) {
   const aboveVwap = vwap === null ? spread > 0 : currentPx >= vwap;
   const belowVwap = vwap === null ? spread < 0 : currentPx <= vwap;
 
-  if (spread >= 3.5 && aboveVwap && greenCandles >= redCandles) {
+  if (spread >= 2.5 && aboveVwap && greenCandles >= 1) {
     return "BULLISH";
   }
-  if (spread <= -3.5 && belowVwap && redCandles >= greenCandles) {
+  if (spread <= -2.5 && belowVwap && redCandles >= 1) {
     return "BEARISH";
   }
   return "SIDEWAYS";
@@ -364,8 +364,8 @@ function getEffective5mFlow(candles, liveSpot) {
   const curPx = Number(liveSpot) > 0 ? Number(liveSpot) : Number(lastBar.close || 0);
 
   if (curOpen > 0 && curPx > 0) {
-    if (curPx < curOpen - 2) return "BEARISH";
-    if (curPx > curOpen + 2) return "BULLISH";
+    if (curPx < curOpen) return "BEARISH";
+    if (curPx > curOpen) return "BULLISH";
   }
 
   const pOpen = Number(prevBar.open || prevBar.close || 0);
@@ -505,7 +505,7 @@ function getPerTradeBudgetCap() {
 
 function resolveAutoTrailing(adx14, tf5m) {
   const trending5m = tf5m === "BULLISH" || tf5m === "BEARISH";
-  if (typeof adx14 === "number" && adx14 >= 28 && trending5m) {
+  if (typeof adx14 === "number" && adx14 >= 26 && trending5m) {
     return { mode: "AGGRESSIVE", gap: 18 };
   }
   if (typeof adx14 === "number" && adx14 < 18) {
@@ -561,14 +561,14 @@ function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
   if (px > peak) {
     prevPeak = peak;
     peak = px;
-    higherHigh = px >= prevPeak;
-  } else if (px >= prev.lastLtp && px >= peak * 0.992) {
+    higherHigh = true;
+  } else if (px >= prev.lastLtp && px >= peak * 0.99) {
     higherHigh = true;
   }
 
-  const aboveVwap = px >= vwap;
-  const volRising = vol > 0 && vol >= prev.lastVol;
-  const weakening = px < peak - 14 || (px < vwap - 5 && px < prev.lastLtp);
+  const aboveVwap = px >= vwap * 0.995;
+  const volRising = vol === 0 || vol >= prev.lastVol * 0.98;
+  const weakening = px < peak - 15 || (px < vwap - 6 && px < prev.lastLtp);
 
   premiumTracker.set(symbol, {
     lastLtp: px,
@@ -577,7 +577,7 @@ function updateOptionPremiumMomentum(symbol, ltp, avgPrice, volume) {
     lastVol: Math.max(prev.lastVol, vol)
   });
 
-  const strong = higherHigh && aboveVwap && (vol === 0 || volRising);
+  const strong = higherHigh && aboveVwap && volRising;
   const summary = `HH:${higherHigh ? "✓" : "•"} · VWAP:${aboveVwap ? "✓" : "•"} · Vol:${volRising ? "↑" : "•"}`;
 
   return {
@@ -618,8 +618,8 @@ function evaluateServerSetups() {
 
   const tf5m = trends.tf5m || "NO DATA";
 
-  const ceNotStretched = overExt <= 55;
-  const peNotStretched = overExt >= -55;
+  const ceNotStretched = overExt <= 120;
+  const peNotStretched = overExt >= -120;
 
   const ceMet = [
     emaSpread !== null && emaSpread >= 6 && ceNotStretched,
@@ -653,8 +653,7 @@ function evaluateServerSetups() {
     if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
   }
 
-  // Relaxed choppy check so real trending moves like 138 -> 160 are not falsely blocked
-  const isChoppy = tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 16 && closedDir === "NEUTRAL";
+  const isChoppy = tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL";
 
   return {
     totalSteps,
@@ -941,7 +940,6 @@ async function manageOpenPosition() {
   const ind = state.indicators || {};
   const emaSpread = typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null;
   const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
-  const adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
   const tf5m = ind.trends?.tf5m || "NO DATA";
   const ev = evaluateServerSetups();
 
@@ -956,22 +954,22 @@ async function manageOpenPosition() {
   }
 
   if (emaSpread !== null) {
-    if (t.direction === "CE" && emaSpread < -4) {
+    if (t.direction === "CE" && emaSpread < -5) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bearish Cross"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && emaSpread > 4) {
+    if (t.direction === "PE" && emaSpread > 5) {
       try { await closeActiveTradePosition("Smart Exit: EMA 9/21 Bullish Cross"); } catch (_) {}
       return;
     }
   }
 
   if (vwapDiff !== null) {
-    if (t.direction === "CE" && vwapDiff < -8) {
+    if (t.direction === "CE" && vwapDiff < -10) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Below VWAP"); } catch (_) {}
       return;
     }
-    if (t.direction === "PE" && vwapDiff > 8) {
+    if (t.direction === "PE" && vwapDiff > 10) {
       try { await closeActiveTradePosition("Smart Exit: Spot Crossed Above VWAP"); } catch (_) {}
       return;
     }
@@ -987,7 +985,7 @@ async function manageOpenPosition() {
   }
 
   const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
-  if (t.peakLtp > t.entryPrice + 14 && t.ltp <= t.peakLtp - 16 && sideMom && sideMom.weakening) {
+  if (t.peakLtp > t.entryPrice + 15 && t.ltp <= t.peakLtp - 18 && sideMom && sideMom.weakening) {
     try { await closeActiveTradePosition("Smart Exit: Premium Momentum Faded"); } catch (_) {}
   }
 }

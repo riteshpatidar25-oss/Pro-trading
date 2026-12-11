@@ -926,6 +926,28 @@ async function manageOpenPosition() {
   const gainPts = Number((t.ltp - t.entryPrice).toFixed(2));
   t.unrealizedPnl = Number((gainPts * t.qty).toFixed(2));
 
+  const gainPct = Number(t.entryPrice) > 0 ? ((gainPts / Number(t.entryPrice)) * 100) : 0;
+  const ind = state.indicators || {};
+  const adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
+  const tf5m = ind.trends?.tf5m || "NO DATA";
+  const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts;
+  const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
+  const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
+
+  const isStrongMove = (
+    adx14 !== null && adx14 >= 24 &&
+    ((t.direction === "CE" && tf5m === "BULLISH" && (typeof ema3m !== "number" || ema3m >= 6) && (vwapDiff === null || vwapDiff >= 10)) ||
+     (t.direction === "PE" && tf5m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))) &&
+    Boolean(sideMom && sideMom.strong)
+  );
+
+  if (gainPct >= 18 && !isStrongMove) {
+    try {
+      await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · Move Not Strong)`);
+    } catch (_) {}
+    return;
+  }
+
   if (!t.costLocked && gainPts >= 12) {
     t.costLocked = true;
     t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2)));

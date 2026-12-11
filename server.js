@@ -194,7 +194,6 @@ function getTodayTradesCount() {
   return state.tradeHistory.filter(t => t && t.date === today && /CE|PE/i.test(String(t.symbol || ""))).length;
 }
 
-// Count only loss SL hits (netPnl < 0) so profit-trailing SL exits do not lock daily trading
 function getTodaySlHitsCount() {
   const today = getTodayIstKey();
   return state.tradeHistory.filter(t => t && t.date === today && /sl/i.test(String(t.reason || "")) && Number(t.netPnl || 0) < 0).length;

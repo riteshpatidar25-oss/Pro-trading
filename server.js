@@ -99,6 +99,7 @@ let lockedSideAfterExit = null;
 let lastTradeExitTimestamp = 0;
 let isServerAutoOrderBusy = false;
 let isPositionActionBusy = false;
+let isTickLoopRunning = false;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -194,6 +195,7 @@ function getTodayTradesCount() {
   return state.tradeHistory.filter(t => t && t.date === today && /CE|PE/i.test(String(t.symbol || ""))).length;
 }
 
+// Count only loss SL hits (netPnl < 0) so profit-trailing SL exits do not lock daily trading
 function getTodaySlHitsCount() {
   const today = getTodayIstKey();
   return state.tradeHistory.filter(t => t && t.date === today && /sl/i.test(String(t.reason || "")) && Number(t.netPnl || 0) < 0).length;
@@ -249,7 +251,6 @@ function calcAdx(candles, period = 14) {
     const prev = slice[i - 1];
     const high = Number(cur.high);
     const low = Number(cur.low);
-    const close = Number(cur.close);
     const prevHigh = Number(prev.high);
     const prevLow = Number(prev.low);
     const prevClose = Number(prev.close);
@@ -451,7 +452,7 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 1000 && candleCache.data) {
+  if (Date.now() - candleCache.fetchedAt < 5000 && candleCache.data) {
     computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c3m);
     return;
   }
@@ -730,7 +731,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     throw new Error("Active position already open");
   }
   if (getTodaySlHitsCount() >= MAX_DAILY_SL_HITS) {
-    throw new Error(`Daily limit reached: ${MAX_DAILY_SL_HITS} loss SL hits today`);
+    throw new Error(`Daily limit reached: ${MAX_DAILY_SL_HITS} loss hits today`);
   }
 
   isPositionActionBusy = true;
@@ -975,6 +976,8 @@ async function runMarketTickLoop() {
     evaluateNewsAndTimeGuard();
     return;
   }
+  if (isTickLoopRunning) return;
+  isTickLoopRunning = true;
 
   try {
     const instruments = await getNfoNiftyInstruments();
@@ -1161,6 +1164,8 @@ async function runMarketTickLoop() {
     }
     state.lastQuoteError = msg;
     evaluateNewsAndTimeGuard();
+  } finally {
+    isTickLoopRunning = false;
   }
 }
 
@@ -1183,6 +1188,7 @@ async function handleKiteCallback(req, res) {
       service: "Ritesh Patidar Pro Fintech Sniper Server",
       autoTrading: config.autoTrading,
       mode: config.mode,
+      connected: state.connected,
       time: new Date().toISOString()
     });
   }
@@ -1197,7 +1203,7 @@ async function handleKiteCallback(req, res) {
       `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"/></head>` +
       `<body style="font-family:sans-serif;background:#0e1222;color:#f3f5ff;padding:24px;">` +
       `<h3 style="color:#38d9a9;">Kite Session Connected Successfully!</h3>` +
-      `<p>Daily access token generated &amp; active. You can return to your Sniper Terminal.</p>` +
+      `<p>Daily access token active hai. Ab wapas apne Sniper Terminal mein jaakar sirf <strong>↻</strong> ya <strong>Check /api/status</strong> dabayein (same Request Token dobara paste na karein).</p>` +
       `<p style="color:#9aa4c7;font-size:13px;">Request Token: <code>${requestToken}</code></p>` +
       `</body></html>`
     );

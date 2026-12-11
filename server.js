@@ -13,6 +13,7 @@ const NIFTY_INDEX_SYMBOL = "NSE:NIFTY 50";
 const NIFTY_INDEX_TOKEN = 256265;
 const DEFAULT_LOT_SIZE = 75;
 const MAX_DAILY_SL_HITS = 2;
+const KITE_ORDER_PRODUCT = "NRML";
 
 const WATCHLIST_STOCKS = [
   { name: "RELIANCE", symbol: "NSE:RELIANCE", sector: "Energy & Telecom" },
@@ -98,6 +99,7 @@ const premiumTracker = new Map();
 let lockedSideAfterExit = null;
 let lastTradeExitTimestamp = 0;
 let lastKitePosSyncAt = 0;
+let lastAutoExitRetryAt = 0;
 let isServerAutoOrderBusy = false;
 let isPositionActionBusy = false;
 let isTickLoopRunning = false;
@@ -132,11 +134,13 @@ function getCurrentIstHhmm() {
 }
 
 function getModeTimeWindows() {
-  // LIVE MIS exits at 15:18 IST to stay ahead of Zerodha's ~15:20 MIS auto square-off
-  if (config.mode === "LIVE") {
-    return { entryStart: 920, entryCutoff: 1515, squareOff: 1518, label: "09:20–15:15 IST entry · 15:18 IST MIS sq-off" };
-  }
-  return { entryStart: 920, entryCutoff: 1523, squareOff: 1525, label: "09:20–15:23 IST entry · 15:25 IST auto sq-off" };
+  // NRML orders allow holding safely past 3:20 PM for the 3:25 PM move
+  return {
+    entryStart: 920,
+    entryCutoff: 1523,
+    squareOff: 1525,
+    label: "09:20–15:23 IST entry · 15:25 IST auto sq-off (NRML)"
+  };
 }
 
 function getTodayIstKey() {
@@ -801,12 +805,12 @@ async function verifyKiteOrderFill(orderId, fallbackPrice) {
   return { status: "PENDING", avgPrice: fallbackPrice, filledQty: 0, reason: "" };
 }
 
-async function getLiveKitePositionQty(tradingsymbol) {
+async function getLiveKitePositionQty(tradingsymbol, product = KITE_ORDER_PRODUCT) {
   if (!kc) return null;
   try {
     const pos = await kc.getPositions();
     const netList = Array.isArray(pos?.net) ? pos.net : [];
-    const match = netList.find(p => p.tradingsymbol === tradingsymbol && p.product === "MIS");
+    const match = netList.find(p => p.tradingsymbol === tradingsymbol && p.product === product);
     if (!match) return 0;
     return Number(match.quantity || 0);
   } catch (_) {
@@ -814,7 +818,7 @@ async function getLiveKitePositionQty(tradingsymbol) {
   }
 }
 
-async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
+async function placeKiteSellWithRetry(symbol, qty, product = KITE_ORDER_PRODUCT, maxRetries = 3) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
@@ -823,7 +827,7 @@ async function placeKiteSellWithRetry(symbol, qty, maxRetries = 3) {
         tradingsymbol: symbol,
         transaction_type: "SELL",
         quantity: qty,
-        product: "MIS",
+        product,
         validity: "DAY",
         order_type: "MARKET"
       });
@@ -895,7 +899,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
         tradingsymbol: picked.symbol,
         transaction_type: "BUY",
         quantity: qty,
-        product: "MIS",
+        product: KITE_ORDER_PRODUCT,
         validity: "DAY",
         order_type: "MARKET"
       });
@@ -925,6 +929,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       direction,
       strike: picked.strike,
       moneyness: picked.moneyness,
+      product: KITE_ORDER_PRODUCT,
       lots: actualLots,
       qty,
       entryPrice: actualEntryPrice,
@@ -943,8 +948,9 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       reason: customReason
     };
     lastKitePosSyncAt = Date.now();
+    lastAutoExitRetryAt = 0;
 
-    pushAlert("BUY", `${isRealOrder ? "REAL" : "PAPER"} BUY ${picked.symbol} [${picked.moneyness}] (${actualLots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryTimeStr}]`);
+    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} [${picked.moneyness}] (${actualLots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryTimeStr}]`);
     return state.activeTrade;
   } finally {
     isPositionActionBusy = false;
@@ -962,6 +968,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
   try {
     let actualExitPrice = Number(t.ltp || t.entryPrice);
     let finalReason = reason;
+    const tradeProduct = t.product || KITE_ORDER_PRODUCT;
 
     if (t.isRealOrder && !skipBrokerSell) {
       if (!kc || !state.connected) {
@@ -971,14 +978,14 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
       }
 
       // Check real Kite net position first so we do not place a duplicate SELL (accidental short)
-      const liveQty = await getLiveKitePositionQty(t.symbol);
+      const liveQty = await getLiveKitePositionQty(t.symbol, tradeProduct);
       if (liveQty === 0) {
         t.exitRetryNeeded = false;
         finalReason = `${reason} (Synced: Closed on Kite)`;
       } else {
         const sellQty = liveQty !== null && liveQty > 0 ? Math.min(t.qty, liveQty) : t.qty;
         try {
-          const sellResp = await placeKiteSellWithRetry(t.symbol, sellQty, 3);
+          const sellResp = await placeKiteSellWithRetry(t.symbol, sellQty, tradeProduct, 3);
           const sellId = sellResp && sellResp.order_id ? String(sellResp.order_id) : "";
           const fill = await verifyKiteOrderFill(sellId, actualExitPrice);
           if (fill.status === "REJECTED" || fill.status === "CANCELLED") {
@@ -1009,6 +1016,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
       reason: finalReason,
       symbol: t.symbol,
       moneyness: t.moneyness || "",
+      product: tradeProduct,
       mode: t.isRealOrder ? "LIVE" : "PAPER",
       isRealOrder: Boolean(t.isRealOrder),
       qty: t.qty,
@@ -1023,6 +1031,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
     if (state.tradeHistory.length > 100) state.tradeHistory.length = 100;
     state.activeTrade = null;
     lastKitePosSyncAt = 0;
+    lastAutoExitRetryAt = 0;
 
     lockedSideAfterExit = t.direction === "PE" ? "PE" : "CE";
     lastTradeExitTimestamp = Date.now();
@@ -1057,7 +1066,7 @@ async function manageOpenPosition() {
   // Periodic real Kite position sync (every 15s) to catch manual exits on Kite mobile app
   if (t.isRealOrder && state.connected && (Date.now() - lastKitePosSyncAt >= 15000)) {
     lastKitePosSyncAt = Date.now();
-    const liveQty = await getLiveKitePositionQty(t.symbol);
+    const liveQty = await getLiveKitePositionQty(t.symbol, t.product || KITE_ORDER_PRODUCT);
     if (liveQty === 0) {
       try {
         await closeActiveTradePosition("Synced: Closed on Kite App", true);
@@ -1068,10 +1077,12 @@ async function manageOpenPosition() {
     }
   }
 
-  // Hard Auto Square-Off (15:18 IST for LIVE MIS, 15:25 IST for PAPER)
+  // Hard Auto Square-Off at 15:25 IST (with 5s retry throttle if a broker exit fails)
   const win = getModeTimeWindows();
   const hhmm = getCurrentIstHhmm();
   if (hhmm >= win.squareOff) {
+    if (Date.now() - lastAutoExitRetryAt < 5000) return;
+    lastAutoExitRetryAt = Date.now();
     const hh = String(Math.floor(win.squareOff / 100)).padStart(2, "0");
     const mm = String(win.squareOff % 100).padStart(2, "0");
     try {
@@ -1366,6 +1377,7 @@ async function handleKiteCallback(req, res) {
     return res.json({
       ok: true,
       service: "Ritesh Patidar Pro Fintech Sniper Server",
+      product: KITE_ORDER_PRODUCT,
       autoTrading: config.autoTrading,
       mode: config.mode,
       connected: state.connected,
@@ -1407,6 +1419,7 @@ app.get("/api/status", (_req, res) => {
     ok: true,
     config: {
       mode: config.mode,
+      product: KITE_ORDER_PRODUCT,
       autoTrading: config.autoTrading,
       manualEventBlock: config.manualEventBlock,
       trailingMode: config.trailingMode,
@@ -1627,5 +1640,5 @@ setInterval(runMarketTickLoop, 2000);
 setInterval(pingSelfDuringMarketHours, 4 * 60 * 1000);
 
 app.listen(PORT, () => {
-  console.log(`Ritesh Patidar Sniper Server running on port ${PORT}`);
+  console.log(`Ritesh Patidar Sniper Server (${KITE_ORDER_PRODUCT}) running on port ${PORT}`);
 });

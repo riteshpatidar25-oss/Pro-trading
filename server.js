@@ -134,7 +134,6 @@ function getCurrentIstHhmm() {
 }
 
 function getModeTimeWindows() {
-  // NRML orders allow holding safely past 3:20 PM for the 3:25 PM move
   return {
     entryStart: 920,
     entryCutoff: 1523,
@@ -552,7 +551,6 @@ function selectBestStrikeFromChain(direction, requestedStrike = null, poolBudget
   const baseLotSize = Number(state.lotSize) || DEFAULT_LOT_SIZE;
   const chain = state.optionChain || [];
 
-  // 1-step ITM priority (50 pts ITM) -> ATM fallback -> 2-step ITM -> 1-step OTM
   const basePriority = direction === "PE"
     ? [atm + 50, atm, atm + 100, atm - 50]
     : [atm - 50, atm, atm - 100, atm + 50];
@@ -573,7 +571,6 @@ function selectBestStrikeFromChain(direction, requestedStrike = null, poolBudget
     const spread = direction === "PE" ? Number(row.peSpread || 0) : Number(row.ceSpread || 0);
     if (!sym || ltp <= 0) return null;
 
-    // In LIVE mode, skip freak-tick / illiquid wide bid-ask spreads (> ₹5 or > 3% of LTP)
     const wideSpread = isLive && spread > Math.max(5, ltp * 0.03);
     if (wideSpread) return null;
 
@@ -587,7 +584,6 @@ function selectBestStrikeFromChain(direction, requestedStrike = null, poolBudget
     };
   };
 
-  // Pass 1: Fit inside per-trade cap (e.g. 80% wallet) AND live margin limit
   for (const k of ordered) {
     const item = inspectRow(k);
     if (!item) continue;
@@ -596,7 +592,6 @@ function selectBestStrikeFromChain(direction, requestedStrike = null, poolBudget
     }
   }
 
-  // Pass 2: Fallback if 1 lot of ITM slightly exceeds capBudget — try ATM / affordable strike within total margin
   const fallbackOrder = Array.from(new Set([atm, direction === "PE" ? atm - 50 : atm + 50, ...ordered]));
   for (const k of fallbackOrder) {
     const item = inspectRow(k);
@@ -777,7 +772,6 @@ function evaluateServerSetups() {
   };
 }
 
-// Verify real Kite order completion so rejected/cancelled orders never create ghost positions
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
   if (!kc || !orderId) return { status: "UNKNOWN", avgPrice: fallbackPrice, filledQty: 0, reason: "" };
   for (let i = 0; i < 6; i++) {
@@ -922,6 +916,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     const actualLots = Math.max(1, Math.round(qty / picked.lotSize));
     const initialSl = Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2));
     const nowObj = new Date();
+    const entryDateStr = getTodayIstKey();
     const entryTimeStr = formatIstTime(nowObj);
 
     state.activeTrade = {
@@ -943,6 +938,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       isRealOrder,
       orderId,
       exitRetryNeeded: false,
+      entryDate: entryDateStr,
       entryTime: entryTimeStr,
       openedAt: nowObj.toISOString(),
       reason: customReason
@@ -950,7 +946,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     lastKitePosSyncAt = Date.now();
     lastAutoExitRetryAt = 0;
 
-    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} [${picked.moneyness}] (${actualLots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryTimeStr}]`);
+    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} [${picked.moneyness}] (${actualLots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryDateStr} ${entryTimeStr}]`);
     return state.activeTrade;
   } finally {
     isPositionActionBusy = false;
@@ -977,7 +973,6 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
         throw new Error("Kite session offline — exit order could not be placed");
       }
 
-      // Check real Kite net position first so we do not place a duplicate SELL (accidental short)
       const liveQty = await getLiveKitePositionQty(t.symbol, tradeProduct);
       if (liveQty === 0) {
         t.exitRetryNeeded = false;
@@ -1006,12 +1001,14 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
 
     const calc = calcCharges(t.entryPrice, actualExitPrice, t.qty);
     const now = new Date();
+    const closeDateStr = getTodayIstKey();
 
     const closed = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       time: formatIstTime(now),
+      entryDate: t.entryDate || (t.openedAt ? getTodayIstKeyFromDate(t.openedAt) : closeDateStr),
       entryTime: t.entryTime || (t.openedAt ? formatIstTime(new Date(t.openedAt)) : ""),
-      date: getTodayIstKey(),
+      date: closeDateStr,
       closedAt: now.toISOString(),
       reason: finalReason,
       symbol: t.symbol,
@@ -1063,7 +1060,6 @@ async function manageOpenPosition() {
   const gainPts = Number((t.ltp - t.entryPrice).toFixed(2));
   t.unrealizedPnl = Number((gainPts * t.qty).toFixed(2));
 
-  // Periodic real Kite position sync (every 15s) to catch manual exits on Kite mobile app
   if (t.isRealOrder && state.connected && (Date.now() - lastKitePosSyncAt >= 15000)) {
     lastKitePosSyncAt = Date.now();
     const liveQty = await getLiveKitePositionQty(t.symbol, t.product || KITE_ORDER_PRODUCT);
@@ -1077,7 +1073,6 @@ async function manageOpenPosition() {
     }
   }
 
-  // Hard Auto Square-Off at 15:25 IST (with 5s retry throttle if a broker exit fails)
   const win = getModeTimeWindows();
   const hhmm = getCurrentIstHhmm();
   if (hhmm >= win.squareOff) {
@@ -1091,7 +1086,6 @@ async function manageOpenPosition() {
     return;
   }
 
-  // Feed stale protection (45s grace so brief network blips don't panic-exit real trades)
   const feedStale = !state.connected || (lastTickChangeAt > 0 && (Date.now() - lastTickChangeAt) > 45000);
   if (feedStale || (state.optionChain && state.optionChain.length > 0 && (!row || liveLtp <= 0))) {
     if (state.connected) {
@@ -1248,7 +1242,6 @@ async function runMarketTickLoop() {
 
     state.optionChain = rows;
 
-    // Track 1-step ITM strikes first (ATM-50 CE, ATM+50 PE), falling back to ATM if unavailable
     const atmRow = rows.find(r => Number(r.strike) === atm) || null;
     const ceTrackRow = rows.find(r => Number(r.strike) === atm - 50 && Number(r.ceLtp) > 0) || atmRow;
     const peTrackRow = rows.find(r => Number(r.strike) === atm + 50 && Number(r.peLtp) > 0) || atmRow;
@@ -1513,83 +1506,6 @@ app.post("/api/manual-exit", async (_req, res) => {
     const closedTrade = await closeActiveTradePosition("Manual Exit");
     if (!closedTrade) return res.status(400).json({ ok: false, error: "No open position" });
     res.json({ ok: true, closedTrade });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post("/api/backtest", async (req, res) => {
-  if (!kc || !state.connected) {
-    return res.status(400).json({ ok: false, error: "Active Kite session required for real 5m candle backtest" });
-  }
-  try {
-    const qty = Math.max(DEFAULT_LOT_SIZE, Number(req.body?.qty) || DEFAULT_LOT_SIZE);
-    const to = new Date();
-    const from = new Date(to.getTime() - 5 * 24 * 60 * 60 * 1000);
-    const bars = await kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from, to);
-    if (!Array.isArray(bars) || bars.length < 30) {
-      return res.status(400).json({ ok: false, error: "Not enough 5m candles returned" });
-    }
-
-    const closes = bars.map(b => Number(b.close));
-    let wins = 0;
-    let losses = 0;
-    let netPts = 0;
-    let grossWinPts = 0;
-    let grossLossPts = 0;
-    let peak = 0;
-    let maxDd = 0;
-    const legs = [];
-
-    for (let i = 22; i < bars.length - 4; i++) {
-      const subCloses = closes.slice(0, i + 1);
-      const e9 = calcEma(subCloses, 9);
-      const e21 = calcEma(subCloses, 21);
-      if (e9 === null || e21 === null) continue;
-      const spread = e9 - e21;
-      const entry = closes[i];
-      const exit = closes[i + 3];
-
-      if (spread >= 8) {
-        const pts = Number((exit - entry).toFixed(1));
-        netPts += pts;
-        if (pts >= 0) { wins++; grossWinPts += pts; } else { losses++; grossLossPts += Math.abs(pts); }
-        legs.push({ side: "CE", entrySpot: entry, exitSpot: exit, pts, reason: pts >= 0 ? "Target" : "SL", time: formatIstTime(new Date(bars[i].date)) });
-        i += 3;
-      } else if (spread <= -8) {
-        const pts = Number((entry - exit).toFixed(1));
-        netPts += pts;
-        if (pts >= 0) { wins++; grossWinPts += pts; } else { losses++; grossLossPts += Math.abs(pts); }
-        legs.push({ side: "PE", entrySpot: entry, exitSpot: exit, pts, reason: pts >= 0 ? "Target" : "SL", time: formatIstTime(new Date(bars[i].date)) });
-        i += 3;
-      }
-
-      if (netPts > peak) peak = netPts;
-      if (peak - netPts > maxDd) maxDd = peak - netPts;
-    }
-
-    const total = wins + losses;
-    const winRate = total ? Math.round((wins / total) * 100) : 0;
-    const profitFactor = grossLossPts > 0 ? (grossWinPts / grossLossPts).toFixed(2) : "∞";
-    const estRupees = Math.round(netPts * 0.55 * qty);
-
-    res.json({
-      ok: true,
-      data: {
-        barsAnalyzed: bars.length,
-        fromStamp: formatIstTime(new Date(bars[0].date)),
-        toStamp: formatIstTime(new Date(bars[bars.length - 1].date)),
-        qtyUsed: qty,
-        wins,
-        losses,
-        winRate,
-        netPoints: `${netPts >= 0 ? "+" : ""}${netPts.toFixed(1)} pts`,
-        estRupees: `${estRupees >= 0 ? "+" : ""}₹${estRupees.toLocaleString("en-IN")}`,
-        profitFactor,
-        maxDdPts: maxDd.toFixed(1),
-        legs: legs.slice(-10).reverse()
-      }
-    });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }

@@ -14,6 +14,7 @@ const NIFTY_INDEX_TOKEN = 256265;
 const DEFAULT_LOT_SIZE = 75;
 const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
+const REQUIRED_CONFIRM_TICKS = 2;
 
 const WATCHLIST_STOCKS = [
   { name: "RELIANCE", symbol: "NSE:RELIANCE", sector: "Energy & Telecom" },
@@ -103,6 +104,9 @@ let lastAutoExitRetryAt = 0;
 let isServerAutoOrderBusy = false;
 let isPositionActionBusy = false;
 let isTickLoopRunning = false;
+
+let confirmSide = null;
+let confirmTickCount = 0;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -721,14 +725,15 @@ function evaluateServerSetups() {
   const peReady = Boolean(state.connected && Number(peMom.ltp || 0) > 0);
 
   const tf5m = trends.tf5m || "NO DATA";
-  const tf5mNotBearish = tf5m !== "BEARISH";
-  const tf5mNotBullish = tf5m !== "BULLISH";
+  // Strict 5m trend lock: CE requires BULLISH, PE requires BEARISH (blocks SIDEWAYS flips)
+  const tf5mStrictBull = tf5m === "BULLISH";
+  const tf5mStrictBear = tf5m === "BEARISH";
 
   const ceNotStretched = overExt <= 250;
   const peNotStretched = overExt >= -250;
 
   const ceMet = [
-    emaSpread3m !== null && emaSpread3m >= 4 && ceNotStretched && tf5mNotBearish,
+    emaSpread3m !== null && emaSpread3m >= 4 && ceNotStretched && tf5mStrictBull,
     orbPts !== null && orbPts >= 15,
     adx14 !== null && adx14 >= 18,
     vwapDiff !== null && vwapDiff >= 8 && closedDir === "BULLISH",
@@ -739,7 +744,7 @@ function evaluateServerSetups() {
   ].filter(Boolean).length;
 
   const peMet = [
-    emaSpread3m !== null && emaSpread3m <= -4 && peNotStretched && tf5mNotBullish,
+    emaSpread3m !== null && emaSpread3m <= -4 && peNotStretched && tf5mStrictBear,
     orbPts !== null && orbPts <= -15,
     adx14 !== null && adx14 >= 18,
     vwapDiff !== null && vwapDiff <= -8 && closedDir === "BEARISH",
@@ -759,7 +764,7 @@ function evaluateServerSetups() {
     if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
   }
 
-  const isChoppy = tf5m === "SIDEWAYS" && typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL";
+  const isChoppy = tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL");
 
   return {
     totalSteps,
@@ -945,6 +950,8 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     };
     lastKitePosSyncAt = Date.now();
     lastAutoExitRetryAt = 0;
+    confirmSide = null;
+    confirmTickCount = 0;
 
     pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} [${picked.moneyness}] (${actualLots}L / ${qty}Q) @ ₹${actualEntryPrice} [${entryDateStr} ${entryTimeStr}]`);
     return state.activeTrade;
@@ -1311,6 +1318,20 @@ async function runMarketTickLoop() {
     const cooldownActive = lastTradeExitTimestamp > 0 && (Date.now() - lastTradeExitTimestamp) < cooldownMs;
     const dailyCapHit = getTodayTradesCount() >= maxTradesDay || getTodaySlHitsCount() >= MAX_DAILY_SL_HITS;
 
+    const ceSignalReady = ev.ceMet === ev.totalSteps && ev.peMet < ev.totalSteps && lockedSideAfterExit !== "CE";
+    const peSignalReady = ev.peMet === ev.totalSteps && ev.ceMet < ev.totalSteps && lockedSideAfterExit !== "PE";
+
+    if (ceSignalReady && !peSignalReady) {
+      confirmTickCount = confirmSide === "CE" ? confirmTickCount + 1 : 1;
+      confirmSide = "CE";
+    } else if (peSignalReady && !ceSignalReady) {
+      confirmTickCount = confirmSide === "PE" ? confirmTickCount + 1 : 1;
+      confirmSide = "PE";
+    } else {
+      confirmSide = null;
+      confirmTickCount = 0;
+    }
+
     if (
       config.autoTrading &&
       !config.manualEventBlock &&
@@ -1320,26 +1341,20 @@ async function runMarketTickLoop() {
       !isPositionActionBusy &&
       !cooldownActive &&
       !dailyCapHit &&
-      !ev.isChoppy
+      !ev.isChoppy &&
+      confirmSide !== null &&
+      confirmTickCount >= REQUIRED_CONFIRM_TICKS
     ) {
-      if (ev.ceMet === ev.totalSteps && ev.peMet < ev.totalSteps && lockedSideAfterExit !== "CE") {
-        isServerAutoOrderBusy = true;
-        try {
-          await openTradePosition("CE", null, "Server Smart Auto CE (ITM)");
-        } catch (err) {
-          pushAlert("EXIT", `Auto CE skipped: ${err.message}`);
-        } finally {
-          isServerAutoOrderBusy = false;
-        }
-      } else if (ev.peMet === ev.totalSteps && ev.ceMet < ev.totalSteps && lockedSideAfterExit !== "PE") {
-        isServerAutoOrderBusy = true;
-        try {
-          await openTradePosition("PE", null, "Server Smart Auto PE (ITM)");
-        } catch (err) {
-          pushAlert("EXIT", `Auto PE skipped: ${err.message}`);
-        } finally {
-          isServerAutoOrderBusy = false;
-        }
+      const sideToBuy = confirmSide;
+      confirmSide = null;
+      confirmTickCount = 0;
+      isServerAutoOrderBusy = true;
+      try {
+        await openTradePosition(sideToBuy, null, `Server Smart Auto ${sideToBuy} (2-Tick Confirmed)`);
+      } catch (err) {
+        pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`);
+      } finally {
+        isServerAutoOrderBusy = false;
       }
     }
   } catch (err) {
@@ -1426,7 +1441,10 @@ app.get("/api/status", (_req, res) => {
       lockedSideAfterExit,
       cooldownRemainingMs,
       todayTradesCount: getTodayTradesCount(),
-      todaySlHitsCount: getTodaySlHitsCount()
+      todaySlHitsCount: getTodaySlHitsCount(),
+      confirmSide,
+      confirmTickCount,
+      requiredConfirmTicks: REQUIRED_CONFIRM_TICKS
     },
     s: state
   });

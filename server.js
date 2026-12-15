@@ -16,14 +16,14 @@ const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 
-// Strong setup thresholds (anti-chase & anti-overextension)
-const MIN_3M_EMA_SPREAD = 5.0;
-const MIN_ADX_STRENGTH = 20.0;
+// Balanced strong setup thresholds (avoids sideways/over-stretched tops while catching real moves)
+const MIN_3M_EMA_SPREAD = 4.0;
+const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
 const MIN_VWAP_DIFF = 8.0;
-const MAX_VWAP_STRETCH = 55.0;
-const MAX_SPOT_OVEREXT = 220.0;
-const PE_MAX_PCR = 0.92;
+const MAX_VWAP_STRETCH = 65.0;
+const MAX_SPOT_OVEREXT = 240.0;
+const PE_MAX_PCR = 1.0;
 const CE_MIN_PCR = 1.0;
 
 const WATCHLIST_STOCKS = [
@@ -359,7 +359,7 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 3.0) {
+function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 2.5) {
   if (!Array.isArray(candles) || candles.length < 22) return { trend: "NO DATA", spread: null, ema9: null };
   const closes = candles.map(c => Number(c.close));
   const currentPx = Number(liveSpot) > 0 ? Number(liveSpot) : closes[closes.length - 1];
@@ -435,7 +435,7 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   }
 
   const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : Number(c5m[c5m.length - 1].close);
-  const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 3.0);
+  const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 2.5);
   const tf3mRes = Array.isArray(c3m) && c3m.length >= 22
     ? classifyTfEmaTrend(c3m, liveSpot, MIN_3M_EMA_SPREAD)
     : tf5mRes;

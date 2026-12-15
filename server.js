@@ -16,6 +16,16 @@ const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 
+// Strong setup thresholds (anti-chase & anti-overextension)
+const MIN_3M_EMA_SPREAD = 5.0;
+const MIN_ADX_STRENGTH = 20.0;
+const MIN_ORB_BREAKOUT = 15.0;
+const MIN_VWAP_DIFF = 8.0;
+const MAX_VWAP_STRETCH = 55.0;
+const MAX_SPOT_OVEREXT = 220.0;
+const PE_MAX_PCR = 0.92;
+const CE_MIN_PCR = 1.0;
+
 const WATCHLIST_STOCKS = [
   { name: "RELIANCE", symbol: "NSE:RELIANCE", sector: "Energy & Telecom" },
   { name: "TCS", symbol: "NSE:TCS", sector: "IT Services" },
@@ -330,7 +340,7 @@ function calcSessionVwap(candles) {
   if (!Array.isArray(candles) || !candles.length) return null;
   const todayKey = getTodayIstKey();
   const todayBars = candles.filter(c => getTodayIstKeyFromDate(c.date) === todayKey);
-  const bars = todayBars.length >= 2 ? todayBars : candles.slice(-20);
+  const bars = todayBars.length ? todayBars : candles.slice(-12);
 
   let pvSum = 0;
   let volSum = 0;
@@ -349,7 +359,7 @@ function calcSessionVwap(candles) {
   return volSum > 0 ? pvSum / volSum : typicalSum / Math.max(1, bars.length);
 }
 
-function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 2.5) {
+function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 3.0) {
   if (!Array.isArray(candles) || candles.length < 22) return { trend: "NO DATA", spread: null, ema9: null };
   const closes = candles.map(c => Number(c.close));
   const currentPx = Number(liveSpot) > 0 ? Number(liveSpot) : closes[closes.length - 1];
@@ -425,9 +435,9 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   }
 
   const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : Number(c5m[c5m.length - 1].close);
-  const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 2.5);
+  const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 3.0);
   const tf3mRes = Array.isArray(c3m) && c3m.length >= 22
-    ? classifyTfEmaTrend(c3m, liveSpot, 2.0)
+    ? classifyTfEmaTrend(c3m, liveSpot, MIN_3M_EMA_SPREAD)
     : tf5mRes;
 
   const emaSpreadPts = tf5mRes.spread;
@@ -725,30 +735,30 @@ function evaluateServerSetups() {
   const peReady = Boolean(state.connected && Number(peMom.ltp || 0) > 0);
 
   const tf5m = trends.tf5m || "NO DATA";
-  // Strict 5m trend lock: CE requires BULLISH, PE requires BEARISH (blocks SIDEWAYS flips)
   const tf5mStrictBull = tf5m === "BULLISH";
   const tf5mStrictBear = tf5m === "BEARISH";
 
-  const ceNotStretched = overExt <= 250;
-  const peNotStretched = overExt >= -250;
+  // Anti-chase & anti-overextension guards (prevents buying stretched tops/bottoms right before reversal)
+  const ceNotStretched = overExt <= MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff <= MAX_VWAP_STRETCH);
+  const peNotStretched = overExt >= -MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff >= -MAX_VWAP_STRETCH);
 
   const ceMet = [
-    emaSpread3m !== null && emaSpread3m >= 4 && ceNotStretched && tf5mStrictBull,
-    orbPts !== null && orbPts >= 15,
-    adx14 !== null && adx14 >= 18,
-    vwapDiff !== null && vwapDiff >= 8 && closedDir === "BULLISH",
-    pcr !== null && pcr >= 1.0,
+    emaSpread3m !== null && emaSpread3m >= MIN_3M_EMA_SPREAD && ceNotStretched && tf5mStrictBull,
+    orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && ceNotStretched,
+    adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
+    vwapDiff !== null && vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH && closedDir === "BULLISH",
+    pcr !== null && pcr >= CE_MIN_PCR,
     guardSafe,
     marketActive,
     ceReady && Boolean(ceMom.strong)
   ].filter(Boolean).length;
 
   const peMet = [
-    emaSpread3m !== null && emaSpread3m <= -4 && peNotStretched && tf5mStrictBear,
-    orbPts !== null && orbPts <= -15,
-    adx14 !== null && adx14 >= 18,
-    vwapDiff !== null && vwapDiff <= -8 && closedDir === "BEARISH",
-    pcr !== null && pcr <= 1.0,
+    emaSpread3m !== null && emaSpread3m <= -MIN_3M_EMA_SPREAD && peNotStretched && tf5mStrictBear,
+    orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && peNotStretched,
+    adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
+    vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH",
+    pcr !== null && pcr <= PE_MAX_PCR,
     guardSafe,
     marketActive,
     peReady && Boolean(peMom.strong)
@@ -1350,7 +1360,7 @@ async function runMarketTickLoop() {
       confirmTickCount = 0;
       isServerAutoOrderBusy = true;
       try {
-        await openTradePosition(sideToBuy, null, `Server Smart Auto ${sideToBuy} (2-Tick Confirmed)`);
+        await openTradePosition(sideToBuy, null, `Server Strong Auto ${sideToBuy} (2-Tick)`);
       } catch (err) {
         pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`);
       } finally {

@@ -16,12 +16,13 @@ const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 
-// Balanced strong setup thresholds (avoids sideways/over-stretched tops while catching real moves)
+// Balanced strong setup thresholds with adjusted ORB (165) & VWAP (135) stretch caps
 const MIN_3M_EMA_SPREAD = 4.0;
 const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
+const MAX_ORB_STRETCH = 165.0;
 const MIN_VWAP_DIFF = 8.0;
-const MAX_VWAP_STRETCH = 65.0;
+const MAX_VWAP_STRETCH = 135.0;
 const MAX_SPOT_OVEREXT = 240.0;
 const PE_MAX_PCR = 1.0;
 const CE_MIN_PCR = 1.0;
@@ -226,7 +227,6 @@ function getTodayTradesCount() {
   return state.tradeHistory.filter(t => t && t.date === today && /CE|PE/i.test(String(t.symbol || ""))).length;
 }
 
-// Count only loss SL hits (netPnl < 0) so profit-trailing SL exits do not lock daily trading
 function getTodaySlHitsCount() {
   const today = getTodayIstKey();
   return state.tradeHistory.filter(t => t && t.date === today && /sl/i.test(String(t.reason || "")) && Number(t.netPnl || 0) < 0).length;
@@ -738,13 +738,12 @@ function evaluateServerSetups() {
   const tf5mStrictBull = tf5m === "BULLISH";
   const tf5mStrictBear = tf5m === "BEARISH";
 
-  // Anti-chase & anti-overextension guards (prevents buying stretched tops/bottoms right before reversal)
   const ceNotStretched = overExt <= MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff <= MAX_VWAP_STRETCH);
   const peNotStretched = overExt >= -MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff >= -MAX_VWAP_STRETCH);
 
   const ceMet = [
     emaSpread3m !== null && emaSpread3m >= MIN_3M_EMA_SPREAD && ceNotStretched && tf5mStrictBull,
-    orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && ceNotStretched,
+    orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && orbPts <= MAX_ORB_STRETCH && ceNotStretched,
     adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
     vwapDiff !== null && vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH && closedDir === "BULLISH",
     pcr !== null && pcr >= CE_MIN_PCR,
@@ -755,7 +754,7 @@ function evaluateServerSetups() {
 
   const peMet = [
     emaSpread3m !== null && emaSpread3m <= -MIN_3M_EMA_SPREAD && peNotStretched && tf5mStrictBear,
-    orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && peNotStretched,
+    orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH && peNotStretched,
     adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
     vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH",
     pcr !== null && pcr <= PE_MAX_PCR,

@@ -16,13 +16,13 @@ const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 
-// Balanced strong setup thresholds with adjusted ORB (165) & VWAP (135) stretch caps
+// Balanced strong setup thresholds with ORB (165) & VWAP (180) stretch caps
 const MIN_3M_EMA_SPREAD = 4.0;
 const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
 const MAX_ORB_STRETCH = 165.0;
 const MIN_VWAP_DIFF = 8.0;
-const MAX_VWAP_STRETCH = 135.0;
+const MAX_VWAP_STRETCH = 180.0;
 const MAX_SPOT_OVEREXT = 240.0;
 const PE_MAX_PCR = 1.0;
 const CE_MIN_PCR = 1.0;

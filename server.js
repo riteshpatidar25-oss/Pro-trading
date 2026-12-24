@@ -764,13 +764,11 @@ function evaluateServerSetups() {
   ].filter(Boolean).length;
 
   const totalSteps = 8;
-  const cooldownMs = clamp(Number(config.cooldownMinutes) || 3, 1, 120) * 60 * 1000;
-  const cooldownDone = lastTradeExitTimestamp === 0 || (Date.now() - lastTradeExitTimestamp) >= cooldownMs;
-  if (cooldownDone) {
+  // Reset lock: same side stays locked after exit until alignment drops to 6/8 or lower (ignores 7/8 -> 8/8)
+  if (lockedSideAfterExit === "CE" && ceMet <= 6) {
     lockedSideAfterExit = null;
-  } else {
-    if (lockedSideAfterExit === "CE" && ceMet < totalSteps) lockedSideAfterExit = null;
-    if (lockedSideAfterExit === "PE" && peMet < totalSteps) lockedSideAfterExit = null;
+  } else if (lockedSideAfterExit === "PE" && peMet <= 6) {
+    lockedSideAfterExit = null;
   }
 
   const isChoppy = tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL");
@@ -1127,7 +1125,7 @@ async function manageOpenPosition() {
     Boolean(sideMom && sideMom.strong)
   );
 
-  if (gainPct >= 18 && !isStrongMove) {
+  if (gainPct >= 20 && !isStrongMove) {
     try {
       await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · Move Not Strong)`);
     } catch (_) {}

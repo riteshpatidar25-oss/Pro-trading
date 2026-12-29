@@ -95,7 +95,9 @@ const state = {
   bigPlayer: { totalCallOiLakhs: null, totalPutOiLakhs: null, pcr: null, smartMoneyBias: "NEUTRAL" },
   activeTrade: null,
   tradeHistory: [],
-  alerts: []
+  alerts: [],
+  journalClearedAt: 0,
+  alertsClearedAt: 0
 };
 
 let kc = null;
@@ -174,7 +176,7 @@ function recomputePaperWallet() {
   state.paperWallet = { startingCapital: start, currentBalance, compoundingBudget, totalChargesPaid: Number(totalCharges.toFixed(2)) };
 }
 
-// Persist both tradeHistory AND activeTrade + safety locks for LIVE crash-safety
+// Persist tradeHistory, activeTrade, locks, and clear timestamps
 function loadPersistedJournal() {
   try {
     if (!fs.existsSync(JOURNAL_FILE_PATH)) return;
@@ -183,6 +185,8 @@ function loadPersistedJournal() {
     if (raw?.activeTrade && raw.activeTrade.symbol) state.activeTrade = raw.activeTrade;
     if (raw?.lockedSideAfterExit) lockedSideAfterExit = raw.lockedSideAfterExit;
     if (Number(raw?.lastTradeExitTimestamp) > 0) lastTradeExitTimestamp = Number(raw.lastTradeExitTimestamp);
+    if (Number(raw?.journalClearedAt) > 0) state.journalClearedAt = Number(raw.journalClearedAt);
+    if (Number(raw?.alertsClearedAt) > 0) state.alertsClearedAt = Number(raw.alertsClearedAt);
     recomputePaperWallet();
   } catch (_) {}
 }
@@ -196,6 +200,8 @@ function savePersistedJournal() {
         activeTrade: state.activeTrade,
         lockedSideAfterExit,
         lastTradeExitTimestamp,
+        journalClearedAt: state.journalClearedAt,
+        alertsClearedAt: state.alertsClearedAt,
         tradeHistory: state.tradeHistory.slice(0, 200)
       }, null, 2),
       "utf8"
@@ -793,6 +799,31 @@ app.post("/api/kill-switch", async (_req, res) => {
   } catch (err) {
     res.status(500).json({ ok: false, autoTrading: false, error: err.message });
   }
+});
+
+// Clear P&L Trade Journal (preserves any open activeTrade safely)
+app.post("/api/journal/clear", (_req, res) => {
+  state.tradeHistory = [];
+  lockedSideAfterExit = null;
+  lastTradeExitTimestamp = 0;
+  state.journalClearedAt = Date.now();
+  recomputePaperWallet();
+  savePersistedJournal();
+  res.json({
+    ok: true,
+    journalClearedAt: state.journalClearedAt,
+    paperWallet: state.paperWallet,
+    tradeHistory: state.tradeHistory,
+    hasActiveTrade: Boolean(state.activeTrade)
+  });
+});
+
+// Clear Live Server Alerts feed
+app.post("/api/alerts/clear", (_req, res) => {
+  state.alerts = [];
+  state.alertsClearedAt = Date.now();
+  savePersistedJournal();
+  res.json({ ok: true, alertsClearedAt: state.alertsClearedAt, alerts: [] });
 });
 
 app.post("/api/journal/sync", (req, res) => {

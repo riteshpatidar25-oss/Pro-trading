@@ -52,9 +52,9 @@ const config = {
   trailingMode: "AUTO",
   maxAllocationPct: 80,
   reinvestPct: 50,
-  cooldownMinutes: 3,
+  cooldownMinutes: 15,
   maxDailyTrades: 5,
-  capital: 15000,
+  capital: 20000,
   apiKey: process.env.KITE_API_KEY || "gekz5nwnv4yy6a3w",
   apiSecret: process.env.KITE_API_SECRET || "996e3uxtwakk563ds298prbzswug90w9",
   accessToken: process.env.KITE_ACCESS_TOKEN || "",
@@ -95,7 +95,7 @@ const state = {
     reason: "Waiting for live Kite connection"
   },
   kiteMargin: { availableCash: 0, netMargin: 0, usableMargin: 0, fetchedAt: null },
-  paperWallet: { startingCapital: 15000, currentBalance: 15000, compoundingBudget: 15000, totalChargesPaid: 0 },
+  paperWallet: { startingCapital: 20000, currentBalance: 20000, compoundingBudget: 20000, totalChargesPaid: 0 },
   bigPlayer: { totalCallOiLakhs: null, totalPutOiLakhs: null, pcr: null, smartMoneyBias: "NEUTRAL" },
   activeTrade: null,
   tradeHistory: [],
@@ -203,7 +203,7 @@ function calcCharges(entryPrice, exitPrice, qty) {
 }
 
 function recomputePaperWallet() {
-  const start = Math.max(15000, Number(config.capital) || 15000);
+  const start = Math.max(15000, Number(config.capital) || 20000);
   let totalNet = 0;
   let totalCharges = 0;
   for (const t of state.tradeHistory) {
@@ -435,7 +435,7 @@ async function refreshMarginsIfNeeded(force = false) {
 function getSizingPoolBudget() {
   if (config.mode === "LIVE") return Math.max(0, Number(state.kiteMargin.usableMargin || 0));
   recomputePaperWallet();
-  return Math.max(0, Number(state.paperWallet.compoundingBudget || state.paperWallet.currentBalance || config.capital || 15000));
+  return Math.max(0, Number(state.paperWallet.compoundingBudget || state.paperWallet.currentBalance || config.capital || 20000));
 }
 
 function getPerTradeBudgetCap() {
@@ -717,7 +717,7 @@ async function runMarketTickLoop() {
     await refreshCandlesIfNeeded(); await refreshMarginsIfNeeded(); evaluateNewsAndTimeGuard(); await manageOpenPosition();
 
     const ev = evaluateServerSetups();
-    const cooldownMs = clamp(Number(config.cooldownMinutes) || 3, 1, 120) * 60 * 1000;
+    const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
     const maxTradesDay = clamp(Number(config.maxDailyTrades) || 5, 1, 20);
     const cooldownActive = lastTradeExitTimestamp > 0 && (Date.now() - lastTradeExitTimestamp) < cooldownMs;
     const dailyCapHit = getTodayTradesCount() >= maxTradesDay || getTodaySlHitsCount() >= MAX_DAILY_SL_HITS;
@@ -763,7 +763,7 @@ app.get("/api/kite/callback", handleKiteCallback);
 
 app.get("/api/status", (_req, res) => {
   recomputePaperWallet(); evaluateNewsAndTimeGuard();
-  const cooldownMs = clamp(Number(config.cooldownMinutes) || 3, 1, 120) * 60 * 1000;
+  const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
   res.json({
     ok: true,
     config: { mode: config.mode, product: KITE_ORDER_PRODUCT, autoTrading: config.autoTrading, manualEventBlock: config.manualEventBlock, trailingMode: config.trailingMode, maxAllocationPct: config.maxAllocationPct, reinvestPct: config.reinvestPct, cooldownMinutes: config.cooldownMinutes, maxDailyTrades: config.maxDailyTrades, capital: config.capital },

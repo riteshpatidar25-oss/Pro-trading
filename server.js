@@ -89,11 +89,7 @@ const state = {
     trends: { tf5m: "NO DATA", tf3m: "NO DATA" },
     error: null
   },
-  newsGuard: {
-    status: "FEED OFFLINE",
-    safe: false,
-    reason: "Waiting for live Kite connection"
-  },
+  newsGuard: { status: "FEED OFFLINE", safe: false, reason: "Waiting for live Kite connection" },
   kiteMargin: { availableCash: 0, netMargin: 0, usableMargin: 0, fetchedAt: null },
   paperWallet: { startingCapital: 20000, currentBalance: 20000, compoundingBudget: 20000, totalChargesPaid: 0 },
   bigPlayer: { totalCallOiLakhs: null, totalPutOiLakhs: null, pcr: null, smartMoneyBias: "NEUTRAL" },
@@ -108,7 +104,6 @@ let candleCache = { fetchedAt: 0, data: null };
 let marginCache = { fetchedAt: 0 };
 let lastTickChangeAt = 0;
 let prevChainSig = "";
-
 const premiumTracker = new Map();
 
 let lockedSideAfterExit = null;
@@ -118,70 +113,33 @@ let lastAutoExitRetryAt = 0;
 let isServerAutoOrderBusy = false;
 let isPositionActionBusy = false;
 let isTickLoopRunning = false;
-
 let confirmSide = null;
 let confirmTickCount = 0;
 
-function clamp(v, min, max) {
-  return Math.max(min, Math.min(max, v));
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
+function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 function getIstParts(dateObj = new Date()) {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
+    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
   }).formatToParts(dateObj);
   const map = {};
   for (const p of parts) map[p.type] = p.value;
   return map;
 }
 
-function getCurrentIstHhmm() {
-  const p = getIstParts(new Date());
-  return Number(p.hour) * 100 + Number(p.minute);
-}
-
-function getModeTimeWindows() {
-  return {
-    entryStart: 920,
-    entryCutoff: 1523,
-    squareOff: 1525,
-    label: "09:20–15:23 IST entry · 15:25 IST auto sq-off (NRML)"
-  };
-}
-
-function getTodayIstKey() {
-  const p = getIstParts(new Date());
-  return `${p.year}-${p.month}-${p.day}`;
-}
-
+function getCurrentIstHhmm() { const p = getIstParts(new Date()); return Number(p.hour) * 100 + Number(p.minute); }
+function getTodayIstKey() { const p = getIstParts(new Date()); return `${p.year}-${p.month}-${p.day}`; }
 function formatIstTime(dateObj = new Date()) {
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  }).format(dateObj);
+  return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(dateObj);
+}
+function getModeTimeWindows() {
+  return { entryStart: 920, entryCutoff: 1523, squareOff: 1525, label: "09:20–15:23 IST entry · 15:25 IST auto sq-off (NRML)" };
 }
 
 function pushAlert(type, message) {
-  state.alerts.unshift({
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    type,
-    message,
-    at: new Date().toISOString()
-  });
+  state.alerts.unshift({ id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, type, message, at: new Date().toISOString() });
   if (state.alerts.length > 25) state.alerts.length = 25;
 }
 
@@ -204,8 +162,7 @@ function calcCharges(entryPrice, exitPrice, qty) {
 
 function recomputePaperWallet() {
   const start = Math.max(15000, Number(config.capital) || 20000);
-  let totalNet = 0;
-  let totalCharges = 0;
+  let totalNet = 0, totalCharges = 0;
   for (const t of state.tradeHistory) {
     if (!t || t.isRealOrder || (t.mode || "PAPER") !== "PAPER") continue;
     totalNet += Number(t.netPnl || 0);
@@ -213,26 +170,20 @@ function recomputePaperWallet() {
   }
   const currentBalance = Number((start + totalNet).toFixed(2));
   const reinvRatio = clamp(Number(config.reinvestPct ?? 50), 0, 100) / 100;
-  const compoundingBudget = totalNet > 0
-    ? Number((start + totalNet * reinvRatio).toFixed(2))
-    : currentBalance;
-
-  state.paperWallet = {
-    startingCapital: start,
-    currentBalance,
-    compoundingBudget,
-    totalChargesPaid: Number(totalCharges.toFixed(2))
-  };
+  const compoundingBudget = totalNet > 0 ? Number((start + totalNet * reinvRatio).toFixed(2)) : currentBalance;
+  state.paperWallet = { startingCapital: start, currentBalance, compoundingBudget, totalChargesPaid: Number(totalCharges.toFixed(2)) };
 }
 
+// Persist both tradeHistory AND activeTrade + safety locks for LIVE crash-safety
 function loadPersistedJournal() {
   try {
     if (!fs.existsSync(JOURNAL_FILE_PATH)) return;
     const raw = JSON.parse(fs.readFileSync(JOURNAL_FILE_PATH, "utf8"));
-    if (Array.isArray(raw?.tradeHistory)) {
-      state.tradeHistory = raw.tradeHistory.slice(0, 200);
-      recomputePaperWallet();
-    }
+    if (Array.isArray(raw?.tradeHistory)) state.tradeHistory = raw.tradeHistory.slice(0, 200);
+    if (raw?.activeTrade && raw.activeTrade.symbol) state.activeTrade = raw.activeTrade;
+    if (raw?.lockedSideAfterExit) lockedSideAfterExit = raw.lockedSideAfterExit;
+    if (Number(raw?.lastTradeExitTimestamp) > 0) lastTradeExitTimestamp = Number(raw.lastTradeExitTimestamp);
+    recomputePaperWallet();
   } catch (_) {}
 }
 
@@ -240,7 +191,13 @@ function savePersistedJournal() {
   try {
     fs.writeFileSync(
       JOURNAL_FILE_PATH,
-      JSON.stringify({ updatedAt: new Date().toISOString(), tradeHistory: state.tradeHistory.slice(0, 200) }, null, 2),
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        activeTrade: state.activeTrade,
+        lockedSideAfterExit,
+        lastTradeExitTimestamp,
+        tradeHistory: state.tradeHistory.slice(0, 200)
+      }, null, 2),
       "utf8"
     );
   } catch (_) {}
@@ -250,31 +207,20 @@ function getTodayTradesCount() {
   const today = getTodayIstKey();
   return state.tradeHistory.filter(t => t && t.date === today && /CE|PE/i.test(String(t.symbol || ""))).length;
 }
-
 function getTodaySlHitsCount() {
   const today = getTodayIstKey();
   return state.tradeHistory.filter(t => t && t.date === today && /sl/i.test(String(t.reason || "")) && Number(t.netPnl || 0) < 0).length;
 }
 
 function initKiteClient() {
-  if (!config.apiKey || !config.accessToken) {
-    kc = null;
-    state.connected = false;
-    return;
-  }
+  if (!config.apiKey || !config.accessToken) { kc = null; state.connected = false; return; }
   kc = new KiteConnect({ api_key: config.apiKey });
   kc.setAccessToken(config.accessToken);
 }
 
 function evaluateNewsAndTimeGuard() {
-  if (config.manualEventBlock) {
-    state.newsGuard = { status: "EVENT PAUSED", safe: false, reason: "Manual Event Pause ON by user" };
-    return;
-  }
-  if (!state.connected) {
-    state.newsGuard = { status: "FEED OFFLINE", safe: false, reason: "Kite session not active" };
-    return;
-  }
+  if (config.manualEventBlock) { state.newsGuard = { status: "EVENT PAUSED", safe: false, reason: "Manual Event Pause ON by user" }; return; }
+  if (!state.connected) { state.newsGuard = { status: "FEED OFFLINE", safe: false, reason: "Kite session not active" }; return; }
   const win = getModeTimeWindows();
   const hhmm = getCurrentIstHhmm();
   if (hhmm < win.entryStart || hhmm > win.entryCutoff) {
@@ -512,8 +458,10 @@ function evaluateServerSetups() {
   const peMet = [emaSpread3m !== null && emaSpread3m <= -MIN_3M_EMA_SPREAD && peNotStretched && tf5m === "BEARISH", orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH && peNotStretched, adx14 !== null && adx14 >= MIN_ADX_STRENGTH, vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH", pcr !== null && pcr <= PE_MAX_PCR, guardSafe, marketActive, state.connected && Number(peMom.ltp || 0) > 0 && Boolean(peMom.strong)].filter(Boolean).length;
 
   const totalSteps = 8;
-  if (lockedSideAfterExit === "CE" && ceMet <= 6) lockedSideAfterExit = null;
-  else if (lockedSideAfterExit === "PE" && peMet <= 6) lockedSideAfterExit = null;
+  let lockChanged = false;
+  if (lockedSideAfterExit === "CE" && ceMet <= 6) { lockedSideAfterExit = null; lockChanged = true; }
+  else if (lockedSideAfterExit === "PE" && peMet <= 6) { lockedSideAfterExit = null; lockChanged = true; }
+  if (lockChanged) savePersistedJournal();
 
   return { totalSteps, marketActive, ceMet, peMet, isChoppy: tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL"), adx14, tf5m };
 }
@@ -565,9 +513,9 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       await refreshMarginsIfNeeded(true);
     }
     const poolBudget = getSizingPoolBudget(), capBudget = getPerTradeBudgetCap();
-    if (config.mode === "LIVE" && poolBudget <= 0) throw new Error("Insufficient usable margin");
+    if (config.mode === "LIVE" && poolBudget <= 0) throw new Error("Insufficient usable margin in Kite account");
     const picked = selectBestStrikeFromChain(direction, requestedStrike, poolBudget, capBudget);
-    if (!picked) throw new Error("No live option strike available");
+    if (!picked) throw new Error(config.mode === "LIVE" ? "Insufficient Kite margin or wide spread on ITM/ATM" : "No live option strike available");
     const ev = evaluateServerSetups(), autoTm = resolveAutoTrailing(ev.adx14, ev.tf5m), smart = computeSmartLotsForStrike(picked.ltp, picked.lotSize);
     const maxMarginLots = Math.max(1, Math.floor((config.mode === "LIVE" ? poolBudget * 0.95 : poolBudget) / (picked.ltp * picked.lotSize)));
     const lots = Math.max(1, Math.min(smart.lots, Number(preferredLots) > 0 ? Math.round(Number(preferredLots)) : smart.lots, maxMarginLots));
@@ -578,7 +526,10 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       const orderResp = await kc.placeOrder("regular", { exchange: "NFO", tradingsymbol: picked.symbol, transaction_type: "BUY", quantity: qty, product: KITE_ORDER_PRODUCT, validity: "DAY", order_type: "MARKET" });
       orderId = orderResp?.order_id ? String(orderResp.order_id) : "";
       const fill = await verifyKiteOrderFill(orderId, picked.ltp);
-      if (fill.status === "REJECTED" || fill.status === "CANCELLED") throw new Error(`Kite BUY rejected: ${fill.reason}`);
+      if (fill.status === "REJECTED" || fill.status === "CANCELLED") {
+        pushAlert("EXIT", `REAL BUY REJECTED (${picked.symbol}): ${fill.reason}`);
+        throw new Error(`Kite BUY rejected: ${fill.reason}`);
+      }
       isRealOrder = true; actualEntryPrice = fill.avgPrice;
       if (fill.filledQty > 0) qty = fill.filledQty;
       await refreshMarginsIfNeeded(true);
@@ -594,7 +545,8 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       entryDate: getTodayIstKey(), entryTime: formatIstTime(nowObj), openedAt: nowObj.toISOString(), reason: customReason
     };
     confirmSide = null; confirmTickCount = 0;
-    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} @ ₹${actualEntryPrice}`);
+    savePersistedJournal();
+    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} (${actualLots}L/${qty}Q) @ ₹${actualEntryPrice}`);
     return state.activeTrade;
   } finally { isPositionActionBusy = false; }
 }
@@ -607,15 +559,21 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
     let actualExitPrice = Number(t.ltp || t.entryPrice), finalReason = reason;
     const tradeProduct = t.product || KITE_ORDER_PRODUCT;
     if (t.isRealOrder && !skipBrokerSell) {
-      if (!kc || !state.connected) { t.exitRetryNeeded = true; throw new Error("Kite offline"); }
+      if (!kc || !state.connected) { t.exitRetryNeeded = true; savePersistedJournal(); throw new Error("Kite offline"); }
       const liveQty = await getLiveKitePositionQty(t.symbol, tradeProduct);
       if (liveQty === 0) { t.exitRetryNeeded = false; finalReason = `${reason} (Synced: Closed on Kite)`; }
       else {
-        const sellResp = await placeKiteSellWithRetry(t.symbol, liveQty > 0 ? Math.min(t.qty, liveQty) : t.qty, tradeProduct, 3);
-        const fill = await verifyKiteOrderFill(sellResp?.order_id ? String(sellResp.order_id) : "", actualExitPrice);
-        if (fill.status === "REJECTED" || fill.status === "CANCELLED") { t.exitRetryNeeded = true; throw new Error(`Kite SELL rejected: ${fill.reason}`); }
-        actualExitPrice = fill.avgPrice; t.exitRetryNeeded = false;
-        await refreshMarginsIfNeeded(true);
+        try {
+          const sellResp = await placeKiteSellWithRetry(t.symbol, liveQty > 0 ? Math.min(t.qty, liveQty) : t.qty, tradeProduct, 3);
+          const fill = await verifyKiteOrderFill(sellResp?.order_id ? String(sellResp.order_id) : "", actualExitPrice);
+          if (fill.status === "REJECTED" || fill.status === "CANCELLED") { t.exitRetryNeeded = true; savePersistedJournal(); throw new Error(`Kite SELL rejected: ${fill.reason}`); }
+          actualExitPrice = fill.avgPrice; t.exitRetryNeeded = false;
+          await refreshMarginsIfNeeded(true);
+        } catch (err) {
+          t.exitRetryNeeded = true; savePersistedJournal();
+          pushAlert("EXIT", `URGENT EXIT FAILED (${t.symbol}): ${err.message}`);
+          throw err;
+        }
       }
     }
     const calc = calcCharges(t.entryPrice, actualExitPrice, t.qty), now = new Date(), closeDateStr = getTodayIstKey();
@@ -633,7 +591,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
     lastTradeExitTimestamp = Date.now();
     recomputePaperWallet();
     savePersistedJournal();
-    pushAlert("EXIT", `EXIT ${closed.symbol} · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
+    pushAlert("EXIT", `EXIT ${closed.symbol} (${finalReason}) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
     return closed;
   } finally { isPositionActionBusy = false; }
 }
@@ -651,7 +609,7 @@ async function manageOpenPosition() {
     lastKitePosSyncAt = Date.now();
     const liveQty = await getLiveKitePositionQty(t.symbol, t.product || KITE_ORDER_PRODUCT);
     if (liveQty === 0) { try { await closeActiveTradePosition("Synced: Closed on Kite App", true); } catch (_) {} return; }
-    else if (liveQty > 0 && liveQty < t.qty) t.qty = liveQty;
+    else if (liveQty > 0 && liveQty < t.qty) { t.qty = liveQty; savePersistedJournal(); }
   }
 
   const win = getModeTimeWindows();
@@ -668,8 +626,8 @@ async function manageOpenPosition() {
   const isStrongMove = adx14 !== null && adx14 >= 24 && ((t.direction === "CE" && tf5m === "BULLISH" && (typeof ema3m !== "number" || ema3m >= 6) && (vwapDiff === null || vwapDiff >= 10)) || (t.direction === "PE" && tf5m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))) && Boolean(sideMom?.strong);
 
   if (gainPct >= 20 && !isStrongMove) { try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · Move Not Strong)`); } catch (_) {} return; }
-  if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); }
-  if (t.peakLtp > t.entryPrice + 10) { const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2)); if (trailed > Number(t.sl)) t.sl = trailed; }
+  if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }
+  if (t.peakLtp > t.entryPrice + 10) { const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2)); if (trailed > Number(t.sl)) { t.sl = trailed; savePersistedJournal(); } }
   if (t.ltp <= Number(t.sl)) { try { await closeActiveTradePosition(Number(t.sl) >= Number(t.entryPrice) ? "Trail SL Profit Lock Hit" : "SL Hit"); } catch (_) {} }
 }
 
@@ -820,6 +778,21 @@ app.post("/api/manual-exit", async (_req, res) => {
     if (!closedTrade) return res.status(400).json({ ok: false, error: "No open position" });
     res.json({ ok: true, closedTrade });
   } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
+});
+
+// Emergency Kill Switch: Auto Trade OFF + Immediate Exit
+app.post("/api/kill-switch", async (_req, res) => {
+  config.autoTrading = false;
+  let closedTrade = null;
+  try {
+    if (state.activeTrade) {
+      closedTrade = await closeActiveTradePosition("KILL SWITCH Exit");
+    }
+    pushAlert("EXIT", "🚨 KILL SWITCH TRIGGERED — Auto Trade OFF");
+    res.json({ ok: true, autoTrading: false, closedTrade });
+  } catch (err) {
+    res.status(500).json({ ok: false, autoTrading: false, error: err.message });
+  }
 });
 
 app.post("/api/journal/sync", (req, res) => {

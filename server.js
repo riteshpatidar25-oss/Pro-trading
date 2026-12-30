@@ -19,6 +19,7 @@ const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
+// Balanced strong setup thresholds with ORB (165) & VWAP (180) stretch caps
 const MIN_3M_EMA_SPREAD = 4.0;
 const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
@@ -312,11 +313,12 @@ function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 2.5) {
     const c = recent3[i], o = Number(c.open || c.close), cl = i === recent3.length - 1 ? currentPx : Number(c.close || 0);
     if (cl > o) greenCandles++; else if (cl < o) redCandles++;
   }
-  const aboveVwap = vwap === null ? spread > 0 : currentPx >= vwap;
-  const belowVwap = vwap === null ? spread < 0 : currentPx <= vwap;
+  // Strict VWAP flip so sharp reversals break stale bullish/bearish bias quickly
+  const aboveVwapStrict = vwap === null ? spread > 0 : currentPx > vwap;
+  const belowVwapStrict = vwap === null ? spread < 0 : currentPx < vwap;
   let trend = "SIDEWAYS";
-  if (spread >= minSpread && aboveVwap && greenCandles >= 1) trend = "BULLISH";
-  else if (spread <= -minSpread && belowVwap && redCandles >= 1) trend = "BEARISH";
+  if (spread >= minSpread && aboveVwapStrict && greenCandles >= 1) trend = "BULLISH";
+  else if (spread <= -minSpread && belowVwapStrict && redCandles >= 1) trend = "BEARISH";
   return { trend, spread, ema9: e9 };
 }
 
@@ -363,7 +365,7 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
 
 async function refreshCandlesIfNeeded() {
   if (!kc) return;
-  if (Date.now() - candleCache.fetchedAt < 5000 && candleCache.data) { computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c3m); return; }
+  if (Date.now() - candleCache.fetchedAt < 2500 && candleCache.data) { computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c3m); return; }
   try {
     const to = new Date(), from5m = new Date(to.getTime() - 6 * 86400000), from3m = new Date(to.getTime() - 4 * 86400000);
     const [c5m, c3mFresh] = await Promise.all([

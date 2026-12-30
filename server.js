@@ -19,7 +19,6 @@ const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
-// Balanced strong setup thresholds with ORB (165) & VWAP (180) stretch caps
 const MIN_3M_EMA_SPREAD = 4.0;
 const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
@@ -143,6 +142,7 @@ function getModeTimeWindows() {
 function pushAlert(type, message) {
   state.alerts.unshift({ id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, type, message, at: new Date().toISOString() });
   if (state.alerts.length > 25) state.alerts.length = 25;
+  savePersistedJournal();
 }
 
 function calcCharges(entryPrice, exitPrice, qty) {
@@ -181,6 +181,7 @@ function loadPersistedJournal() {
     if (!fs.existsSync(JOURNAL_FILE_PATH)) return;
     const raw = JSON.parse(fs.readFileSync(JOURNAL_FILE_PATH, "utf8"));
     if (Array.isArray(raw?.tradeHistory)) state.tradeHistory = raw.tradeHistory.slice(0, 200);
+    if (Array.isArray(raw?.alerts)) state.alerts = raw.alerts.slice(0, 25);
     if (raw?.activeTrade && raw.activeTrade.symbol) state.activeTrade = raw.activeTrade;
     if (raw?.lockedSideAfterExit) lockedSideAfterExit = raw.lockedSideAfterExit;
     if (Number(raw?.lastTradeExitTimestamp) > 0) lastTradeExitTimestamp = Number(raw.lastTradeExitTimestamp);
@@ -201,6 +202,7 @@ function savePersistedJournal() {
         lastTradeExitTimestamp,
         journalClearedAt: state.journalClearedAt,
         alertsClearedAt: state.alertsClearedAt,
+        alerts: state.alerts.slice(0, 25),
         tradeHistory: state.tradeHistory.slice(0, 200)
       }, null, 2),
       "utf8"
@@ -335,11 +337,9 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   }
   const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : Number(c5m[c5m.length - 1].close);
   const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 2.5);
-  // Strict 3m classification (no silent fallback to 5m so 3m & 5m are genuinely verified)
   const hasReal3m = Array.isArray(c3m) && c3m.length >= 22;
   const tf3mRes = hasReal3m ? classifyTfEmaTrend(c3m, liveSpot, MIN_3M_EMA_SPREAD) : { trend: "NO DATA", spread: null, ema9: null };
-  const emaSpreadPts = tf5mRes.spread;
-  const ema3mSpreadPts = tf3mRes.spread;
+  const emaSpreadPts = tf5mRes.spread, ema3mSpreadPts = tf3mRes.spread;
   const anchorEma9 = tf3mRes.ema9 !== null ? tf3mRes.ema9 : tf5mRes.ema9;
   const spotOverExtensionPts = anchorEma9 !== null ? Number((liveSpot - anchorEma9).toFixed(1)) : 0;
   const lastClosedCandleDir = getEffective5mFlow(c5m, liveSpot);
@@ -355,16 +355,8 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
   const adx14 = calcAdx(c5m.map((b, idx) => idx !== c5m.length - 1 ? b : { ...b, high: Math.max(Number(b.high), liveSpot), low: Math.min(Number(b.low), liveSpot), close: liveSpot }), 14);
   state.indicators = {
-    hasRealCandles: true,
-    source: "KITE_HISTORICAL",
-    emaSpreadPts,
-    ema3mSpreadPts,
-    vwapDiffPts,
-    adx14,
-    orbPts,
-    lastClosedCandleDir,
-    spotOverExtensionPts,
-    trends: { tf5m: tf5mRes.trend, tf3m: tf3mRes.trend },
+    hasRealCandles: true, source: "KITE_HISTORICAL", emaSpreadPts, ema3mSpreadPts, vwapDiffPts, adx14, orbPts,
+    lastClosedCandleDir, spotOverExtensionPts, trends: { tf5m: tf5mRes.trend, tf3m: tf3mRes.trend },
     error: hasReal3m ? null : "3m candles unavailable"
   };
 }
@@ -475,11 +467,8 @@ function evaluateServerSetups() {
   const marketActive = state.connected && (Date.now() - lastTickChangeAt <= 30000);
   const ceMom = state.premiumMomentum?.ce || { strong: false, ltp: 0 }, peMom = state.premiumMomentum?.pe || { strong: false, ltp: 0 };
 
-  const tf5m = trends.tf5m || "NO DATA";
-  const tf3m = trends.tf3m || "NO DATA";
-  const bothBull = tf3m === "BULLISH" && tf5m === "BULLISH";
-  const bothBear = tf3m === "BEARISH" && tf5m === "BEARISH";
-
+  const tf5m = trends.tf5m || "NO DATA", tf3m = trends.tf3m || "NO DATA";
+  const bothBull = tf3m === "BULLISH" && tf5m === "BULLISH", bothBear = tf3m === "BEARISH" && tf5m === "BEARISH";
   const ceNotStretched = overExt <= MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff <= MAX_VWAP_STRETCH);
   const peNotStretched = overExt >= -MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff >= -MAX_VWAP_STRETCH);
 
@@ -488,10 +477,7 @@ function evaluateServerSetups() {
     orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && orbPts <= MAX_ORB_STRETCH && ceNotStretched,
     adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
     vwapDiff !== null && vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH && closedDir === "BULLISH",
-    pcr !== null && pcr >= CE_MIN_PCR,
-    guardSafe,
-    marketActive,
-    state.connected && Number(ceMom.ltp || 0) > 0 && Boolean(ceMom.strong)
+    pcr !== null && pcr >= CE_MIN_PCR, guardSafe, marketActive, state.connected && Number(ceMom.ltp || 0) > 0 && Boolean(ceMom.strong)
   ].filter(Boolean).length;
 
   const peMet = [
@@ -499,10 +485,7 @@ function evaluateServerSetups() {
     orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH && peNotStretched,
     adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
     vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH",
-    pcr !== null && pcr <= PE_MAX_PCR,
-    guardSafe,
-    marketActive,
-    state.connected && Number(peMom.ltp || 0) > 0 && Boolean(peMom.strong)
+    pcr !== null && pcr <= PE_MAX_PCR, guardSafe, marketActive, state.connected && Number(peMom.ltp || 0) > 0 && Boolean(peMom.strong)
   ].filter(Boolean).length;
 
   const totalSteps = 8;
@@ -511,9 +494,7 @@ function evaluateServerSetups() {
   else if (lockedSideAfterExit === "PE" && peMet <= 6) { lockedSideAfterExit = null; lockChanged = true; }
   if (lockChanged) savePersistedJournal();
 
-  const isChoppy = tf5m === "SIDEWAYS" || tf3m === "SIDEWAYS" || (!bothBull && !bothBear) || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL");
-
-  return { totalSteps, marketActive, ceMet, peMet, isChoppy, adx14, tf5m, tf3m };
+  return { totalSteps, marketActive, ceMet, peMet, isChoppy: tf5m === "SIDEWAYS" || tf3m === "SIDEWAYS" || (!bothBull && !bothBear) || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL"), adx14, tf5m, tf3m };
 }
 
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
@@ -854,13 +835,7 @@ app.post("/api/journal/clear", (_req, res) => {
   state.journalClearedAt = Date.now();
   recomputePaperWallet();
   savePersistedJournal();
-  res.json({
-    ok: true,
-    journalClearedAt: state.journalClearedAt,
-    paperWallet: state.paperWallet,
-    tradeHistory: state.tradeHistory,
-    hasActiveTrade: Boolean(state.activeTrade)
-  });
+  res.json({ ok: true, journalClearedAt: state.journalClearedAt, paperWallet: state.paperWallet, tradeHistory: state.tradeHistory, hasActiveTrade: Boolean(state.activeTrade) });
 });
 
 app.post("/api/alerts/clear", (_req, res) => {

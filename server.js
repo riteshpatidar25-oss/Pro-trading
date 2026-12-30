@@ -176,7 +176,6 @@ function recomputePaperWallet() {
   state.paperWallet = { startingCapital: start, currentBalance, compoundingBudget, totalChargesPaid: Number(totalCharges.toFixed(2)) };
 }
 
-// Persist tradeHistory, activeTrade, locks, and clear timestamps
 function loadPersistedJournal() {
   try {
     if (!fs.existsSync(JOURNAL_FILE_PATH)) return;
@@ -336,8 +335,11 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   }
   const liveSpot = Number(state.niftySpot) > 0 ? Number(state.niftySpot) : Number(c5m[c5m.length - 1].close);
   const tf5mRes = classifyTfEmaTrend(c5m, liveSpot, 2.5);
-  const tf3mRes = Array.isArray(c3m) && c3m.length >= 22 ? classifyTfEmaTrend(c3m, liveSpot, MIN_3M_EMA_SPREAD) : tf5mRes;
-  const emaSpreadPts = tf5mRes.spread, ema3mSpreadPts = tf3mRes.spread !== null ? tf3mRes.spread : emaSpreadPts;
+  // Strict 3m classification (no silent fallback to 5m so 3m & 5m are genuinely verified)
+  const hasReal3m = Array.isArray(c3m) && c3m.length >= 22;
+  const tf3mRes = hasReal3m ? classifyTfEmaTrend(c3m, liveSpot, MIN_3M_EMA_SPREAD) : { trend: "NO DATA", spread: null, ema9: null };
+  const emaSpreadPts = tf5mRes.spread;
+  const ema3mSpreadPts = tf3mRes.spread;
   const anchorEma9 = tf3mRes.ema9 !== null ? tf3mRes.ema9 : tf5mRes.ema9;
   const spotOverExtensionPts = anchorEma9 !== null ? Number((liveSpot - anchorEma9).toFixed(1)) : 0;
   const lastClosedCandleDir = getEffective5mFlow(c5m, liveSpot);
@@ -352,7 +354,19 @@ function computeIndicatorsFromCandles(c5m, c3m = null) {
   if (liveSpot > orbHigh) orbPts = Number((liveSpot - orbHigh).toFixed(1));
   else if (liveSpot < orbLow) orbPts = Number((liveSpot - orbLow).toFixed(1));
   const adx14 = calcAdx(c5m.map((b, idx) => idx !== c5m.length - 1 ? b : { ...b, high: Math.max(Number(b.high), liveSpot), low: Math.min(Number(b.low), liveSpot), close: liveSpot }), 14);
-  state.indicators = { hasRealCandles: true, source: "KITE_HISTORICAL", emaSpreadPts, ema3mSpreadPts, vwapDiffPts, adx14, orbPts, lastClosedCandleDir, spotOverExtensionPts, trends: { tf5m: tf5mRes.trend, tf3m: tf3mRes.trend }, error: null };
+  state.indicators = {
+    hasRealCandles: true,
+    source: "KITE_HISTORICAL",
+    emaSpreadPts,
+    ema3mSpreadPts,
+    vwapDiffPts,
+    adx14,
+    orbPts,
+    lastClosedCandleDir,
+    spotOverExtensionPts,
+    trends: { tf5m: tf5mRes.trend, tf3m: tf3mRes.trend },
+    error: hasReal3m ? null : "3m candles unavailable"
+  };
 }
 
 async function refreshCandlesIfNeeded() {
@@ -360,7 +374,11 @@ async function refreshCandlesIfNeeded() {
   if (Date.now() - candleCache.fetchedAt < 5000 && candleCache.data) { computeIndicatorsFromCandles(candleCache.data.c5m, candleCache.data.c3m); return; }
   try {
     const to = new Date(), from5m = new Date(to.getTime() - 6 * 86400000), from3m = new Date(to.getTime() - 4 * 86400000);
-    const [c5m, c3m] = await Promise.all([kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to), kc.getHistoricalData(NIFTY_INDEX_TOKEN, "3minute", from3m, to).catch(() => null)]);
+    const [c5m, c3mFresh] = await Promise.all([
+      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "5minute", from5m, to),
+      kc.getHistoricalData(NIFTY_INDEX_TOKEN, "3minute", from3m, to).catch(() => null)
+    ]);
+    const c3m = Array.isArray(c3mFresh) && c3mFresh.length >= 22 ? c3mFresh : (candleCache.data?.c3m || null);
     candleCache = { fetchedAt: Date.now(), data: { c5m, c3m } };
     computeIndicatorsFromCandles(c5m, c3m);
   } catch (err) { state.indicators.error = err?.message || "Historical candle permission error"; }
@@ -447,7 +465,7 @@ function updateOptionPremiumMomentum(symbol, strike, ltp, avgPrice, volume) {
 
 function evaluateServerSetups() {
   const ind = state.indicators, trends = ind.trends || {}, hasReal = Boolean(state.connected && ind.hasRealCandles);
-  const emaSpread3m = hasReal && typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : (hasReal && typeof ind.emaSpreadPts === "number" ? ind.emaSpreadPts : null);
+  const emaSpread3m = hasReal && typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : null;
   const vwapDiff = hasReal && typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
   const adx14 = hasReal && typeof ind.adx14 === "number" ? ind.adx14 : null;
   const orbPts = hasReal && typeof ind.orbPts === "number" ? ind.orbPts : null;
@@ -456,12 +474,36 @@ function evaluateServerSetups() {
   const guardSafe = Boolean(state.newsGuard?.safe) && !config.manualEventBlock;
   const marketActive = state.connected && (Date.now() - lastTickChangeAt <= 30000);
   const ceMom = state.premiumMomentum?.ce || { strong: false, ltp: 0 }, peMom = state.premiumMomentum?.pe || { strong: false, ltp: 0 };
+
   const tf5m = trends.tf5m || "NO DATA";
+  const tf3m = trends.tf3m || "NO DATA";
+  const bothBull = tf3m === "BULLISH" && tf5m === "BULLISH";
+  const bothBear = tf3m === "BEARISH" && tf5m === "BEARISH";
+
   const ceNotStretched = overExt <= MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff <= MAX_VWAP_STRETCH);
   const peNotStretched = overExt >= -MAX_SPOT_OVEREXT && (vwapDiff === null || vwapDiff >= -MAX_VWAP_STRETCH);
 
-  const ceMet = [emaSpread3m !== null && emaSpread3m >= MIN_3M_EMA_SPREAD && ceNotStretched && tf5m === "BULLISH", orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && orbPts <= MAX_ORB_STRETCH && ceNotStretched, adx14 !== null && adx14 >= MIN_ADX_STRENGTH, vwapDiff !== null && vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH && closedDir === "BULLISH", pcr !== null && pcr >= CE_MIN_PCR, guardSafe, marketActive, state.connected && Number(ceMom.ltp || 0) > 0 && Boolean(ceMom.strong)].filter(Boolean).length;
-  const peMet = [emaSpread3m !== null && emaSpread3m <= -MIN_3M_EMA_SPREAD && peNotStretched && tf5m === "BEARISH", orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH && peNotStretched, adx14 !== null && adx14 >= MIN_ADX_STRENGTH, vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH", pcr !== null && pcr <= PE_MAX_PCR, guardSafe, marketActive, state.connected && Number(peMom.ltp || 0) > 0 && Boolean(peMom.strong)].filter(Boolean).length;
+  const ceMet = [
+    emaSpread3m !== null && emaSpread3m >= MIN_3M_EMA_SPREAD && bothBull && ceNotStretched,
+    orbPts !== null && orbPts >= MIN_ORB_BREAKOUT && orbPts <= MAX_ORB_STRETCH && ceNotStretched,
+    adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
+    vwapDiff !== null && vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH && closedDir === "BULLISH",
+    pcr !== null && pcr >= CE_MIN_PCR,
+    guardSafe,
+    marketActive,
+    state.connected && Number(ceMom.ltp || 0) > 0 && Boolean(ceMom.strong)
+  ].filter(Boolean).length;
+
+  const peMet = [
+    emaSpread3m !== null && emaSpread3m <= -MIN_3M_EMA_SPREAD && bothBear && peNotStretched,
+    orbPts !== null && orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH && peNotStretched,
+    adx14 !== null && adx14 >= MIN_ADX_STRENGTH,
+    vwapDiff !== null && vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH && closedDir === "BEARISH",
+    pcr !== null && pcr <= PE_MAX_PCR,
+    guardSafe,
+    marketActive,
+    state.connected && Number(peMom.ltp || 0) > 0 && Boolean(peMom.strong)
+  ].filter(Boolean).length;
 
   const totalSteps = 8;
   let lockChanged = false;
@@ -469,7 +511,9 @@ function evaluateServerSetups() {
   else if (lockedSideAfterExit === "PE" && peMet <= 6) { lockedSideAfterExit = null; lockChanged = true; }
   if (lockChanged) savePersistedJournal();
 
-  return { totalSteps, marketActive, ceMet, peMet, isChoppy: tf5m === "SIDEWAYS" || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL"), adx14, tf5m };
+  const isChoppy = tf5m === "SIDEWAYS" || tf3m === "SIDEWAYS" || (!bothBull && !bothBear) || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL");
+
+  return { totalSteps, marketActive, ceMet, peMet, isChoppy, adx14, tf5m, tf3m };
 }
 
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
@@ -626,10 +670,15 @@ async function manageOpenPosition() {
   }
 
   const gainPct = Number(t.entryPrice) > 0 ? ((gainPts / Number(t.entryPrice)) * 100) : 0;
-  const ind = state.indicators || {}, adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null, tf5m = ind.trends?.tf5m || "NO DATA";
-  const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts, vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
+  const ind = state.indicators || {}, adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
+  const tf5m = ind.trends?.tf5m || "NO DATA", tf3m = ind.trends?.tf3m || "NO DATA";
+  const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts;
+  const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
   const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
-  const isStrongMove = adx14 !== null && adx14 >= 24 && ((t.direction === "CE" && tf5m === "BULLISH" && (typeof ema3m !== "number" || ema3m >= 6) && (vwapDiff === null || vwapDiff >= 10)) || (t.direction === "PE" && tf5m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))) && Boolean(sideMom?.strong);
+  const isStrongMove = adx14 !== null && adx14 >= 24 && (
+    (t.direction === "CE" && tf5m === "BULLISH" && tf3m === "BULLISH" && (typeof ema3m !== "number" || ema3m >= 6) && (vwapDiff === null || vwapDiff >= 10)) ||
+    (t.direction === "PE" && tf5m === "BEARISH" && tf3m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))
+  ) && Boolean(sideMom?.strong);
 
   if (gainPct >= 20 && !isStrongMove) { try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · Move Not Strong)`); } catch (_) {} return; }
   if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }
@@ -693,7 +742,7 @@ async function runMarketTickLoop() {
 
     if (config.autoTrading && !config.manualEventBlock && ev.marketActive && !state.activeTrade && !isServerAutoOrderBusy && !isPositionActionBusy && !cooldownActive && !dailyCapHit && !ev.isChoppy && confirmSide && confirmTickCount >= REQUIRED_CONFIRM_TICKS) {
       const sideToBuy = confirmSide; confirmSide = null; confirmTickCount = 0; isServerAutoOrderBusy = true;
-      try { await openTradePosition(sideToBuy, null, `Server Strong Auto ${sideToBuy} (2-Tick)`); }
+      try { await openTradePosition(sideToBuy, null, `Server Strong Auto ${sideToBuy} (3m+5m 2-Tick)`); }
       catch (err) { pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`); }
       finally { isServerAutoOrderBusy = false; }
     }
@@ -786,14 +835,11 @@ app.post("/api/manual-exit", async (_req, res) => {
   } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
 });
 
-// Emergency Kill Switch: Auto Trade OFF + Immediate Exit
 app.post("/api/kill-switch", async (_req, res) => {
   config.autoTrading = false;
   let closedTrade = null;
   try {
-    if (state.activeTrade) {
-      closedTrade = await closeActiveTradePosition("KILL SWITCH Exit");
-    }
+    if (state.activeTrade) closedTrade = await closeActiveTradePosition("KILL SWITCH Exit");
     pushAlert("EXIT", "🚨 KILL SWITCH TRIGGERED — Auto Trade OFF");
     res.json({ ok: true, autoTrading: false, closedTrade });
   } catch (err) {
@@ -801,7 +847,6 @@ app.post("/api/kill-switch", async (_req, res) => {
   }
 });
 
-// Clear P&L Trade Journal (preserves any open activeTrade safely)
 app.post("/api/journal/clear", (_req, res) => {
   state.tradeHistory = [];
   lockedSideAfterExit = null;
@@ -818,7 +863,6 @@ app.post("/api/journal/clear", (_req, res) => {
   });
 });
 
-// Clear Live Server Alerts feed
 app.post("/api/alerts/clear", (_req, res) => {
   state.alerts = [];
   state.alertsClearedAt = Date.now();

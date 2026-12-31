@@ -19,7 +19,6 @@ const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
-// Balanced strong setup thresholds with ORB (165) & VWAP (180) stretch caps
 const MIN_3M_EMA_SPREAD = 4.0;
 const MIN_ADX_STRENGTH = 18.0;
 const MIN_ORB_BREAKOUT = 15.0;
@@ -313,7 +312,6 @@ function classifyTfEmaTrend(candles, liveSpot = null, minSpread = 2.5) {
     const c = recent3[i], o = Number(c.open || c.close), cl = i === recent3.length - 1 ? currentPx : Number(c.close || 0);
     if (cl > o) greenCandles++; else if (cl < o) redCandles++;
   }
-  // Strict VWAP flip so sharp reversals break stale bullish/bearish bias quickly
   const aboveVwapStrict = vwap === null ? spread > 0 : currentPx > vwap;
   const belowVwapStrict = vwap === null ? spread < 0 : currentPx < vwap;
   let trend = "SIDEWAYS";

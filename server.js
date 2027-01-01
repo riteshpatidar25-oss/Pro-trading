@@ -162,18 +162,29 @@ function calcCharges(entryPrice, exitPrice, qty) {
   return { grossPnl, charges, netPnl };
 }
 
+function summarizeLedgerByMode(isLiveFilter) {
+  const list = (state.tradeHistory || []).filter(t => t && (Boolean(t.isRealOrder) || t.mode === "LIVE") === isLiveFilter);
+  let netPnl = 0, charges = 0, wins = 0;
+  const days = new Set();
+  for (const t of list) {
+    const n = Number(t.netPnl || 0);
+    netPnl = Number((netPnl + n).toFixed(2));
+    charges = Number((charges + Number(t.charges || 0)).toFixed(2));
+    if (n > 0) wins += 1;
+    if (t.date || t.entryDate) days.add(t.date || t.entryDate);
+  }
+  const activeDays = days.size;
+  const avgPerDay = activeDays > 0 ? Number((netPnl / activeDays).toFixed(2)) : 0;
+  return { trades: list.length, wins, activeDays, netPnl, charges, avgPerDay };
+}
+
 function recomputePaperWallet() {
   const start = Math.max(15000, Number(config.capital) || 20000);
-  let totalNet = 0, totalCharges = 0;
-  for (const t of state.tradeHistory) {
-    if (!t || t.isRealOrder || (t.mode || "PAPER") !== "PAPER") continue;
-    totalNet += Number(t.netPnl || 0);
-    totalCharges += Number(t.charges || 0);
-  }
-  const currentBalance = Number((start + totalNet).toFixed(2));
+  const paper = summarizeLedgerByMode(false);
+  const currentBalance = Number((start + paper.netPnl).toFixed(2));
   const reinvRatio = clamp(Number(config.reinvestPct ?? 50), 0, 100) / 100;
-  const compoundingBudget = totalNet > 0 ? Number((start + totalNet * reinvRatio).toFixed(2)) : currentBalance;
-  state.paperWallet = { startingCapital: start, currentBalance, compoundingBudget, totalChargesPaid: Number(totalCharges.toFixed(2)) };
+  const compoundingBudget = paper.netPnl > 0 ? Number((start + paper.netPnl * reinvRatio).toFixed(2)) : currentBalance;
+  state.paperWallet = { startingCapital: start, currentBalance, compoundingBudget, totalChargesPaid: paper.charges };
 }
 
 function loadPersistedJournal() {
@@ -813,6 +824,10 @@ app.get("/api/status", (_req, res) => {
       todayTradesCount: getTodayTradesCount(),
       todaySlHitsCount: getTodaySlHitsCount(),
       confirmSide, confirmTickCount, requiredConfirmTicks: REQUIRED_CONFIRM_TICKS
+    },
+    ledgerSummary: {
+      paper: summarizeLedgerByMode(false),
+      live: summarizeLedgerByMode(true)
     },
     s: state
   });

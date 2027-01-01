@@ -44,6 +44,16 @@ const WATCHLIST_STOCKS = [
   { name: "NTPC", symbol: "NSE:NTPC", sector: "Power" }
 ];
 
+const taxConfig = {
+  brokeragePerOrder: Number(process.env.TAX_BROKERAGE_PER_ORDER ?? 20), // BUY + SELL = 2 orders -> ₹40 default
+  sttSellRate: Number(process.env.TAX_STT_SELL_RATE ?? 0.0015),
+  txnRate: Number(process.env.TAX_TXN_RATE ?? 0.0003553),
+  stampBuyRate: Number(process.env.TAX_STAMP_BUY_RATE ?? 0.00003),
+  sebiRate: Number(process.env.TAX_SEBI_RATE ?? 0.000001),
+  gstRate: Number(process.env.TAX_GST_RATE ?? 0.18),
+  useActualKiteCharges: process.env.USE_ACTUAL_KITE_CHARGES !== "false"
+};
+
 const config = {
   mode: process.env.TRADE_MODE === "LIVE" ? "LIVE" : "PAPER",
   autoTrading: process.env.AUTO_TRADING === "true",
@@ -145,37 +155,52 @@ function pushAlert(type, message) {
   savePersistedJournal();
 }
 
-function calcCharges(entryPrice, exitPrice, qty) {
+function calcCharges(entryPrice, exitPrice, qty, overrideCharges = null) {
   const q = Math.max(1, Number(qty) || DEFAULT_LOT_SIZE);
   const buyVal = Math.max(0, Number(entryPrice) || 0) * q;
   const sellVal = Math.max(0, Number(exitPrice) || 0) * q;
-  const turnover = buyVal + sellVal;
-  const brokerage = 40;
-  const stt = sellVal * 0.0015;
-  const exchTxn = turnover * 0.0003553;
-  const stampDuty = buyVal * 0.00003;
-  const sebi = turnover * 0.000001;
-  const gst = 0.18 * (brokerage + exchTxn + sebi);
-  const charges = Number((brokerage + stt + exchTxn + stampDuty + sebi + gst).toFixed(2));
+  const points = Number((Number(exitPrice || 0) - Number(entryPrice || 0)).toFixed(2));
   const grossPnl = Number((sellVal - buyVal).toFixed(2));
+
+  let charges;
+  let chargeSource = "CONFIG_FORMULA";
+  if (typeof overrideCharges === "number" && Number.isFinite(overrideCharges) && overrideCharges >= 0) {
+    charges = Number(overrideCharges.toFixed(2));
+    chargeSource = "KITE_ACTUAL";
+  } else {
+    const turnover = buyVal + sellVal;
+    const brokerage = Math.max(0, Number(taxConfig.brokeragePerOrder || 20)) * 2;
+    const stt = sellVal * Math.max(0, Number(taxConfig.sttSellRate || 0));
+    const exchTxn = turnover * Math.max(0, Number(taxConfig.txnRate || 0));
+    const stampDuty = buyVal * Math.max(0, Number(taxConfig.stampBuyRate || 0));
+    const sebi = turnover * Math.max(0, Number(taxConfig.sebiRate || 0));
+    const gst = Math.max(0, Number(taxConfig.gstRate || 0)) * (brokerage + exchTxn + sebi);
+    charges = Number((brokerage + stt + exchTxn + stampDuty + sebi + gst).toFixed(2));
+  }
+
   const netPnl = Number((grossPnl - charges).toFixed(2));
-  return { grossPnl, charges, netPnl };
+  return { points, grossPnl, charges, netPnl, chargeSource };
 }
 
 function summarizeLedgerByMode(isLiveFilter) {
   const list = (state.tradeHistory || []).filter(t => t && (Boolean(t.isRealOrder) || t.mode === "LIVE") === isLiveFilter);
-  let netPnl = 0, charges = 0, wins = 0;
-  const days = new Set();
+  let netPnl = 0, charges = 0, points = 0, wins = 0;
+  const dayNetMap = new Map();
   for (const t of list) {
     const n = Number(t.netPnl || 0);
+    const dt = t.date || t.entryDate || getTodayIstKey();
     netPnl = Number((netPnl + n).toFixed(2));
     charges = Number((charges + Number(t.charges || 0)).toFixed(2));
+    points = Number((points + Number(t.points ?? (Number(t.exitPrice || 0) - Number(t.entryPrice || 0)))).toFixed(2));
     if (n > 0) wins += 1;
-    if (t.date || t.entryDate) days.add(t.date || t.entryDate);
+    dayNetMap.set(dt, Number(((dayNetMap.get(dt) || 0) + n).toFixed(2)));
   }
-  const activeDays = days.size;
+  const activeDays = dayNetMap.size;
+  const winDays = Array.from(dayNetMap.values()).filter(v => v > 0).length;
+  const dayWinRatePct = activeDays > 0 ? Number(((winDays / activeDays) * 100).toFixed(1)) : 0;
+  const tradeWinRatePct = list.length > 0 ? Number(((wins / list.length) * 100).toFixed(1)) : 0;
   const avgPerDay = activeDays > 0 ? Number((netPnl / activeDays).toFixed(2)) : 0;
-  return { trades: list.length, wins, activeDays, netPnl, charges, avgPerDay };
+  return { trades: list.length, wins, activeDays, winDays, dayWinRatePct, tradeWinRatePct, points, netPnl, charges, avgPerDay };
 }
 
 function recomputePaperWallet() {
@@ -538,12 +563,21 @@ async function verifyKiteOrderFill(orderId, fallbackPrice) {
       const history = await kc.getOrderHistory(orderId);
       if (Array.isArray(history) && history.length) {
         const latest = history[history.length - 1], status = String(latest.status || "").toUpperCase();
-        if (status === "COMPLETE") return { status: "COMPLETE", avgPrice: Number(latest.average_price) > 0 ? Number(latest.average_price) : fallbackPrice, filledQty: Number(latest.filled_quantity || 0), reason: "" };
-        if (status === "REJECTED" || status === "CANCELLED") return { status, avgPrice: fallbackPrice, filledQty: Number(latest.filled_quantity || 0), reason: latest.status_message || `Order ${status}` };
+        if (status === "COMPLETE") {
+          const explicitCharges = typeof latest.charges === "number" ? latest.charges : null;
+          return {
+            status: "COMPLETE",
+            avgPrice: Number(latest.average_price) > 0 ? Number(latest.average_price) : fallbackPrice,
+            filledQty: Number(latest.filled_quantity || 0),
+            charges: explicitCharges,
+            reason: ""
+          };
+        }
+        if (status === "REJECTED" || status === "CANCELLED") return { status, avgPrice: fallbackPrice, filledQty: Number(latest.filled_quantity || 0), charges: null, reason: latest.status_message || `Order ${status}` };
       }
     } catch (_) {}
   }
-  return { status: "PENDING", avgPrice: fallbackPrice, filledQty: 0, reason: "" };
+  return { status: "PENDING", avgPrice: fallbackPrice, filledQty: 0, charges: null, reason: "" };
 }
 
 async function getLiveKitePositionQty(tradingsymbol, product = KITE_ORDER_PRODUCT) {
@@ -584,7 +618,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     const maxMarginLots = Math.max(1, Math.floor((config.mode === "LIVE" ? poolBudget * 0.95 : poolBudget) / (picked.ltp * picked.lotSize)));
     const lots = Math.max(1, Math.min(smart.lots, Number(preferredLots) > 0 ? Math.round(Number(preferredLots)) : smart.lots, maxMarginLots));
     let qty = Math.max(picked.lotSize, lots * picked.lotSize);
-    let isRealOrder = false, orderId = null, actualEntryPrice = picked.ltp;
+    let isRealOrder = false, orderId = null, actualEntryPrice = picked.ltp, entryCharges = null;
 
     if (config.mode === "LIVE") {
       const orderResp = await kc.placeOrder("regular", { exchange: "NFO", tradingsymbol: picked.symbol, transaction_type: "BUY", quantity: qty, product: KITE_ORDER_PRODUCT, validity: "DAY", order_type: "MARKET" });
@@ -596,6 +630,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       }
       isRealOrder = true; actualEntryPrice = fill.avgPrice;
       if (fill.filledQty > 0) qty = fill.filledQty;
+      if (typeof fill.charges === "number") entryCharges = fill.charges;
       await refreshMarginsIfNeeded(true);
     }
 
@@ -605,7 +640,7 @@ async function openTradePosition(direction, requestedStrike = null, customReason
       symbol: picked.symbol, direction, strike: picked.strike, moneyness: picked.moneyness, product: KITE_ORDER_PRODUCT,
       lots: actualLots, qty, entryPrice: actualEntryPrice, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
       sl: Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2)), costLocked: false,
-      trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, isRealOrder, orderId, exitRetryNeeded: false,
+      trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, isRealOrder, orderId, entryCharges, exitRetryNeeded: false,
       entryDate: getTodayIstKey(), entryTime: formatIstTime(nowObj), openedAt: nowObj.toISOString(), reason: customReason
     };
     confirmSide = null; confirmTickCount = 0;
@@ -620,7 +655,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
   if (!t || isPositionActionBusy) return null;
   isPositionActionBusy = true;
   try {
-    let actualExitPrice = Number(t.ltp || t.entryPrice), finalReason = reason;
+    let actualExitPrice = Number(t.ltp || t.entryPrice), finalReason = reason, exitCharges = null;
     const tradeProduct = t.product || KITE_ORDER_PRODUCT;
     if (t.isRealOrder && !skipBrokerSell) {
       if (!kc || !state.connected) { t.exitRetryNeeded = true; savePersistedJournal(); throw new Error("Kite offline"); }
@@ -632,6 +667,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
           const fill = await verifyKiteOrderFill(sellResp?.order_id ? String(sellResp.order_id) : "", actualExitPrice);
           if (fill.status === "REJECTED" || fill.status === "CANCELLED") { t.exitRetryNeeded = true; savePersistedJournal(); throw new Error(`Kite SELL rejected: ${fill.reason}`); }
           actualExitPrice = fill.avgPrice; t.exitRetryNeeded = false;
+          if (typeof fill.charges === "number") exitCharges = fill.charges;
           await refreshMarginsIfNeeded(true);
         } catch (err) {
           t.exitRetryNeeded = true; savePersistedJournal();
@@ -640,13 +676,17 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
         }
       }
     }
-    const calc = calcCharges(t.entryPrice, actualExitPrice, t.qty), now = new Date(), closeDateStr = getTodayIstKey();
+    const actualCharges = (t.isRealOrder && taxConfig.useActualKiteCharges && (typeof t.entryCharges === "number" || typeof exitCharges === "number"))
+      ? Number(((t.entryCharges || 0) + (exitCharges || 0)).toFixed(2))
+      : null;
+    const calc = calcCharges(t.entryPrice, actualExitPrice, t.qty, actualCharges), now = new Date(), closeDateStr = getTodayIstKey();
     const closed = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, time: formatIstTime(now),
       entryDate: t.entryDate || closeDateStr, entryTime: t.entryTime || "", date: closeDateStr, closedAt: now.toISOString(),
       reason: finalReason, symbol: t.symbol, moneyness: t.moneyness || "", product: tradeProduct,
       mode: t.isRealOrder ? "LIVE" : "PAPER", isRealOrder: Boolean(t.isRealOrder), qty: t.qty,
-      entryPrice: t.entryPrice, exitPrice: actualExitPrice, grossPnl: calc.grossPnl, charges: calc.charges, netPnl: calc.netPnl
+      entryPrice: t.entryPrice, exitPrice: actualExitPrice, points: calc.points,
+      grossPnl: calc.grossPnl, charges: calc.charges, chargeSource: calc.chargeSource, netPnl: calc.netPnl
     };
     state.tradeHistory.unshift(closed);
     if (state.tradeHistory.length > 200) state.tradeHistory.length = 200;
@@ -655,7 +695,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
     lastTradeExitTimestamp = Date.now();
     recomputePaperWallet();
     savePersistedJournal();
-    pushAlert("EXIT", `EXIT ${closed.symbol} (${finalReason}) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
+    pushAlert("EXIT", `EXIT ${closed.symbol} (${calc.points >= 0 ? "+" : ""}${calc.points} pts) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
     return closed;
   } finally { isPositionActionBusy = false; }
 }
@@ -696,9 +736,7 @@ async function manageOpenPosition() {
 
   const isExhaustedMove = gainPct >= 24 || (gainPct >= 18 && !isStrongMove);
   if (isExhaustedMove) {
-    try {
-      await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · ${isStrongMove ? "Peak Cap" : "Momentum Weak"})`);
-    } catch (_) {}
+    try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · ${isStrongMove ? "Peak Cap" : "Momentum Weak"})`); } catch (_) {}
     return;
   }
 
@@ -772,13 +810,7 @@ async function runMarketTickLoop() {
       const bypassedLock = lockedSideAfterExit === sideToBuy && isSuperStrongSide(sideToBuy, ev);
       confirmSide = null; confirmTickCount = 0; isServerAutoOrderBusy = true;
       try {
-        await openTradePosition(
-          sideToBuy,
-          null,
-          bypassedLock
-            ? `Server Super-Strong Override ${sideToBuy} (Bypass 6/8 Lock)`
-            : `Server Strong Auto ${sideToBuy} (3m+5m 2-Tick)`
-        );
+        await openTradePosition(sideToBuy, null, bypassedLock ? `Server Super-Strong Override ${sideToBuy} (Bypass 6/8 Lock)` : `Server Strong Auto ${sideToBuy} (3m+5m 2-Tick)`);
       } catch (err) { pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`); }
       finally { isServerAutoOrderBusy = false; }
     }
@@ -817,18 +849,15 @@ app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
     config: { mode: config.mode, product: KITE_ORDER_PRODUCT, autoTrading: config.autoTrading, manualEventBlock: config.manualEventBlock, trailingMode: config.trailingMode, maxAllocationPct: config.maxAllocationPct, reinvestPct: config.reinvestPct, cooldownMinutes: config.cooldownMinutes, maxDailyTrades: config.maxDailyTrades, capital: config.capital },
+    taxConfig,
     guards: {
       lockedSideAfterExit,
       overrideReadySide: lockedSideAfterExit && isSuperStrongSide(lockedSideAfterExit, ev) ? lockedSideAfterExit : null,
       cooldownRemainingMs: lastTradeExitTimestamp > 0 ? Math.max(0, (lastTradeExitTimestamp + cooldownMs) - Date.now()) : 0,
-      todayTradesCount: getTodayTradesCount(),
-      todaySlHitsCount: getTodaySlHitsCount(),
+      todayTradesCount: getTodayTradesCount(), todaySlHitsCount: getTodaySlHitsCount(),
       confirmSide, confirmTickCount, requiredConfirmTicks: REQUIRED_CONFIRM_TICKS
     },
-    ledgerSummary: {
-      paper: summarizeLedgerByMode(false),
-      live: summarizeLedgerByMode(true)
-    },
+    ledgerSummary: { paper: summarizeLedgerByMode(false), live: summarizeLedgerByMode(true) },
     s: state
   });
 });
@@ -847,8 +876,20 @@ app.post("/api/config", (req, res) => {
   if (typeof b.apiKey === "string" && b.apiKey.trim()) config.apiKey = b.apiKey.trim();
   if (typeof b.apiSecret === "string" && b.apiSecret.trim()) config.apiSecret = b.apiSecret.trim();
   if (typeof b.accessToken === "string" && b.accessToken.trim()) { config.accessToken = b.accessToken.trim(); initKiteClient(); }
+
+  if (b.taxConfig && typeof b.taxConfig === "object") {
+    const tc = b.taxConfig;
+    if (Number.isFinite(Number(tc.brokeragePerOrder)) && Number(tc.brokeragePerOrder) >= 0) taxConfig.brokeragePerOrder = Number(tc.brokeragePerOrder);
+    if (Number.isFinite(Number(tc.sttSellRate)) && Number(tc.sttSellRate) >= 0) taxConfig.sttSellRate = Number(tc.sttSellRate);
+    if (Number.isFinite(Number(tc.txnRate)) && Number(tc.txnRate) >= 0) taxConfig.txnRate = Number(tc.txnRate);
+    if (Number.isFinite(Number(tc.stampBuyRate)) && Number(tc.stampBuyRate) >= 0) taxConfig.stampBuyRate = Number(tc.stampBuyRate);
+    if (Number.isFinite(Number(tc.sebiRate)) && Number(tc.sebiRate) >= 0) taxConfig.sebiRate = Number(tc.sebiRate);
+    if (Number.isFinite(Number(tc.gstRate)) && Number(tc.gstRate) >= 0) taxConfig.gstRate = Number(tc.gstRate);
+    if (typeof tc.useActualKiteCharges === "boolean") taxConfig.useActualKiteCharges = tc.useActualKiteCharges;
+  }
+
   recomputePaperWallet(); evaluateNewsAndTimeGuard();
-  res.json({ ok: true, config });
+  res.json({ ok: true, config, taxConfig });
 });
 
 app.post("/api/kite/session", async (req, res) => {
@@ -896,19 +937,13 @@ app.post("/api/kill-switch", async (_req, res) => {
 });
 
 app.post("/api/journal/clear", (_req, res) => {
-  state.tradeHistory = [];
-  lockedSideAfterExit = null;
-  lastTradeExitTimestamp = 0;
-  state.journalClearedAt = Date.now();
-  recomputePaperWallet();
-  savePersistedJournal();
+  state.tradeHistory = []; lockedSideAfterExit = null; lastTradeExitTimestamp = 0; state.journalClearedAt = Date.now();
+  recomputePaperWallet(); savePersistedJournal();
   res.json({ ok: true, journalClearedAt: state.journalClearedAt, paperWallet: state.paperWallet, tradeHistory: state.tradeHistory, hasActiveTrade: Boolean(state.activeTrade) });
 });
 
 app.post("/api/alerts/clear", (_req, res) => {
-  state.alerts = [];
-  state.alertsClearedAt = Date.now();
-  savePersistedJournal();
+  state.alerts = []; state.alertsClearedAt = Date.now(); savePersistedJournal();
   res.json({ ok: true, alertsClearedAt: state.alertsClearedAt, alerts: [] });
 });
 
@@ -923,8 +958,7 @@ app.post("/api/journal/sync", (req, res) => {
   state.tradeHistory = Array.from(map.values())
     .sort((a, b) => String(b.closedAt || b.date || "").localeCompare(String(a.closedAt || a.date || "")))
     .slice(0, 200);
-  recomputePaperWallet();
-  savePersistedJournal();
+  recomputePaperWallet(); savePersistedJournal();
   res.json({ ok: true, count: state.tradeHistory.length, tradeHistory: state.tradeHistory, paperWallet: state.paperWallet });
 });
 

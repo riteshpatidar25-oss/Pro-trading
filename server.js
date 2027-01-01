@@ -218,6 +218,16 @@ function loadPersistedJournal() {
   try {
     if (!fs.existsSync(JOURNAL_FILE_PATH)) return;
     const raw = JSON.parse(fs.readFileSync(JOURNAL_FILE_PATH, "utf8"));
+    if (raw?.config) {
+      if (raw.config.mode === "PAPER" || raw.config.mode === "LIVE") config.mode = raw.config.mode;
+      if (typeof raw.config.autoTrading === "boolean") config.autoTrading = raw.config.autoTrading;
+      if (typeof raw.config.manualEventBlock === "boolean") config.manualEventBlock = raw.config.manualEventBlock;
+      if (Number(raw.config.capital) >= 15000) config.capital = Number(raw.config.capital);
+      if (Number(raw.config.maxAllocationPct) > 0) config.maxAllocationPct = clamp(Number(raw.config.maxAllocationPct), 5, 95);
+      if (typeof raw.config.reinvestPct === "number") config.reinvestPct = clamp(raw.config.reinvestPct, 0, 100);
+      if (Number(raw.config.cooldownMinutes) > 0) config.cooldownMinutes = clamp(Math.round(Number(raw.config.cooldownMinutes)), 1, 120);
+      if (Number(raw.config.maxDailyTrades) > 0) config.maxDailyTrades = clamp(Math.round(Number(raw.config.maxDailyTrades)), 1, 20);
+    }
     if (Array.isArray(raw?.tradeHistory)) state.tradeHistory = raw.tradeHistory.slice(0, 200);
     if (Array.isArray(raw?.alerts)) state.alerts = raw.alerts.slice(0, 25);
     if (raw?.activeTrade && raw.activeTrade.symbol) state.activeTrade = raw.activeTrade;
@@ -236,6 +246,16 @@ function savePersistedJournal() {
       tmpPath,
       JSON.stringify({
         updatedAt: new Date().toISOString(),
+        config: {
+          mode: config.mode,
+          autoTrading: config.autoTrading,
+          manualEventBlock: config.manualEventBlock,
+          capital: config.capital,
+          maxAllocationPct: config.maxAllocationPct,
+          reinvestPct: config.reinvestPct,
+          cooldownMinutes: config.cooldownMinutes,
+          maxDailyTrades: config.maxDailyTrades
+        },
         activeTrade: state.activeTrade,
         lockedSideAfterExit,
         lastTradeExitTimestamp,
@@ -948,7 +968,7 @@ app.post("/api/config", (req, res) => {
     if (typeof tc.useActualKiteCharges === "boolean") taxConfig.useActualKiteCharges = tc.useActualKiteCharges;
   }
 
-  recomputePaperWallet(); evaluateNewsAndTimeGuard();
+  recomputePaperWallet(); evaluateNewsAndTimeGuard(); savePersistedJournal();
   res.json({ ok: true, config, taxConfig });
 });
 
@@ -990,8 +1010,10 @@ app.post("/api/kill-switch", async (_req, res) => {
   try {
     if (state.activeTrade) closedTrade = await closeActiveTradePosition("KILL SWITCH Exit");
     pushAlert("EXIT", "🚨 KILL SWITCH TRIGGERED — Auto Trade OFF");
+    savePersistedJournal();
     res.json({ ok: true, autoTrading: false, closedTrade });
   } catch (err) {
+    savePersistedJournal();
     res.status(500).json({ ok: false, autoTrading: false, error: err.message });
   }
 });

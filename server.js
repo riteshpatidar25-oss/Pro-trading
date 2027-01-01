@@ -45,7 +45,7 @@ const WATCHLIST_STOCKS = [
 ];
 
 const taxConfig = {
-  brokeragePerOrder: Number(process.env.TAX_BROKERAGE_PER_ORDER ?? 20), // BUY + SELL = 2 orders -> ₹40 default
+  brokeragePerOrder: Number(process.env.TAX_BROKERAGE_PER_ORDER ?? 20),
   sttSellRate: Number(process.env.TAX_STT_SELL_RATE ?? 0.0015),
   txnRate: Number(process.env.TAX_TXN_RATE ?? 0.0003553),
   stampBuyRate: Number(process.env.TAX_STAMP_BUY_RATE ?? 0.00003),
@@ -556,7 +556,7 @@ function isSuperStrongSide(direction, ev) {
 }
 
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
-  if (!kc || !orderId) return { status: "UNKNOWN", avgPrice: fallbackPrice, filledQty: 0, reason: "" };
+  if (!kc || !orderId) return { status: "UNKNOWN", avgPrice: fallbackPrice, filledQty: 0, charges: null, reason: "" };
   for (let i = 0; i < 6; i++) {
     await sleep(400);
     try {

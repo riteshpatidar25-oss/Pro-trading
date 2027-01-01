@@ -497,6 +497,28 @@ function evaluateServerSetups() {
   return { totalSteps, marketActive, ceMet, peMet, isChoppy: tf5m === "SIDEWAYS" || tf3m === "SIDEWAYS" || (!bothBull && !bothBear) || (typeof adx14 === "number" && adx14 < 15 && closedDir === "NEUTRAL"), adx14, tf5m, tf3m };
 }
 
+function isSuperStrongSide(direction, ev) {
+  const ind = state.indicators || {};
+  const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
+  const orbPts = typeof ind.orbPts === "number" ? ind.orbPts : null;
+  const overExt = Number(ind.spotOverExtensionPts || 0);
+  const adxOk = typeof ev.adx14 === "number" && ev.adx14 >= 26;
+
+  if (direction === "CE") {
+    const momOk = Boolean(state.premiumMomentum?.ce?.strong) && Number(state.premiumMomentum?.ce?.ltp || 0) > 0;
+    const stretchOk = overExt <= MAX_SPOT_OVEREXT
+      && (vwapDiff === null || (vwapDiff >= MIN_VWAP_DIFF && vwapDiff <= MAX_VWAP_STRETCH))
+      && (orbPts === null || (orbPts >= MIN_ORB_BREAKOUT && orbPts <= MAX_ORB_STRETCH));
+    return ev.tf3m === "BULLISH" && ev.tf5m === "BULLISH" && adxOk && momOk && stretchOk;
+  }
+
+  const momOk = Boolean(state.premiumMomentum?.pe?.strong) && Number(state.premiumMomentum?.pe?.ltp || 0) > 0;
+  const stretchOk = overExt >= -MAX_SPOT_OVEREXT
+    && (vwapDiff === null || (vwapDiff <= -MIN_VWAP_DIFF && vwapDiff >= -MAX_VWAP_STRETCH))
+    && (orbPts === null || (orbPts <= -MIN_ORB_BREAKOUT && orbPts >= -MAX_ORB_STRETCH));
+  return ev.tf3m === "BEARISH" && ev.tf5m === "BEARISH" && adxOk && momOk && stretchOk;
+}
+
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
   if (!kc || !orderId) return { status: "UNKNOWN", avgPrice: fallbackPrice, filledQty: 0, reason: "" };
   for (let i = 0; i < 6; i++) {
@@ -661,7 +683,14 @@ async function manageOpenPosition() {
     (t.direction === "PE" && tf5m === "BEARISH" && tf3m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))
   ) && Boolean(sideMom?.strong);
 
-  if (gainPct >= 20 && !isStrongMove) { try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · Move Not Strong)`); } catch (_) {} return; }
+  const isExhaustedMove = gainPct >= 24 || (gainPct >= 18 && !isStrongMove);
+  if (isExhaustedMove) {
+    try {
+      await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · ${isStrongMove ? "Peak Cap" : "Momentum Weak"})`);
+    } catch (_) {}
+    return;
+  }
+
   if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }
   if (t.peakLtp > t.entryPrice + 10) { const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2)); if (trailed > Number(t.sl)) { t.sl = trailed; savePersistedJournal(); } }
   if (t.ltp <= Number(t.sl)) { try { await closeActiveTradePosition(Number(t.sl) >= Number(t.entryPrice) ? "Trail SL Profit Lock Hit" : "SL Hit"); } catch (_) {} }
@@ -715,16 +744,31 @@ async function runMarketTickLoop() {
     const maxTradesDay = clamp(Number(config.maxDailyTrades) || 5, 1, 20);
     const cooldownActive = lastTradeExitTimestamp > 0 && (Date.now() - lastTradeExitTimestamp) < cooldownMs;
     const dailyCapHit = getTodayTradesCount() >= maxTradesDay || getTodaySlHitsCount() >= MAX_DAILY_SL_HITS;
-    const ceSignalReady = ev.ceMet === ev.totalSteps && ev.peMet < ev.totalSteps && lockedSideAfterExit !== "CE";
-    const peSignalReady = ev.peMet === ev.totalSteps && ev.ceMet < ev.totalSteps && lockedSideAfterExit !== "PE";
+
+    const ceOverrideReady = lockedSideAfterExit === "CE" && isSuperStrongSide("CE", ev);
+    const peOverrideReady = lockedSideAfterExit === "PE" && isSuperStrongSide("PE", ev);
+    const ceLockActive = lockedSideAfterExit === "CE" && !ceOverrideReady;
+    const peLockActive = lockedSideAfterExit === "PE" && !peOverrideReady;
+
+    const ceSignalReady = ev.ceMet === ev.totalSteps && ev.peMet < ev.totalSteps && !ceLockActive;
+    const peSignalReady = ev.peMet === ev.totalSteps && ev.ceMet < ev.totalSteps && !peLockActive;
     if (ceSignalReady && !peSignalReady) { confirmTickCount = confirmSide === "CE" ? confirmTickCount + 1 : 1; confirmSide = "CE"; }
     else if (peSignalReady && !ceSignalReady) { confirmTickCount = confirmSide === "PE" ? confirmTickCount + 1 : 1; confirmSide = "PE"; }
     else { confirmSide = null; confirmTickCount = 0; }
 
     if (config.autoTrading && !config.manualEventBlock && ev.marketActive && !state.activeTrade && !isServerAutoOrderBusy && !isPositionActionBusy && !cooldownActive && !dailyCapHit && !ev.isChoppy && confirmSide && confirmTickCount >= REQUIRED_CONFIRM_TICKS) {
-      const sideToBuy = confirmSide; confirmSide = null; confirmTickCount = 0; isServerAutoOrderBusy = true;
-      try { await openTradePosition(sideToBuy, null, `Server Strong Auto ${sideToBuy} (3m+5m 2-Tick)`); }
-      catch (err) { pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`); }
+      const sideToBuy = confirmSide;
+      const bypassedLock = lockedSideAfterExit === sideToBuy && isSuperStrongSide(sideToBuy, ev);
+      confirmSide = null; confirmTickCount = 0; isServerAutoOrderBusy = true;
+      try {
+        await openTradePosition(
+          sideToBuy,
+          null,
+          bypassedLock
+            ? `Server Super-Strong Override ${sideToBuy} (Bypass 6/8 Lock)`
+            : `Server Strong Auto ${sideToBuy} (3m+5m 2-Tick)`
+        );
+      } catch (err) { pushAlert("EXIT", `Auto ${sideToBuy} skipped: ${err.message}`); }
       finally { isServerAutoOrderBusy = false; }
     }
   } catch (err) {
@@ -757,11 +801,19 @@ app.get("/api/kite/callback", handleKiteCallback);
 
 app.get("/api/status", (_req, res) => {
   recomputePaperWallet(); evaluateNewsAndTimeGuard();
+  const ev = evaluateServerSetups();
   const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
   res.json({
     ok: true,
     config: { mode: config.mode, product: KITE_ORDER_PRODUCT, autoTrading: config.autoTrading, manualEventBlock: config.manualEventBlock, trailingMode: config.trailingMode, maxAllocationPct: config.maxAllocationPct, reinvestPct: config.reinvestPct, cooldownMinutes: config.cooldownMinutes, maxDailyTrades: config.maxDailyTrades, capital: config.capital },
-    guards: { lockedSideAfterExit, cooldownRemainingMs: lastTradeExitTimestamp > 0 ? Math.max(0, (lastTradeExitTimestamp + cooldownMs) - Date.now()) : 0, todayTradesCount: getTodayTradesCount(), todaySlHitsCount: getTodaySlHitsCount(), confirmSide, confirmTickCount, requiredConfirmTicks: REQUIRED_CONFIRM_TICKS },
+    guards: {
+      lockedSideAfterExit,
+      overrideReadySide: lockedSideAfterExit && isSuperStrongSide(lockedSideAfterExit, ev) ? lockedSideAfterExit : null,
+      cooldownRemainingMs: lastTradeExitTimestamp > 0 ? Math.max(0, (lastTradeExitTimestamp + cooldownMs) - Date.now()) : 0,
+      todayTradesCount: getTodayTradesCount(),
+      todaySlHitsCount: getTodaySlHitsCount(),
+      confirmSide, confirmTickCount, requiredConfirmTicks: REQUIRED_CONFIRM_TICKS
+    },
     s: state
   });
 });

@@ -17,6 +17,7 @@ const DEFAULT_LOT_SIZE = 75;
 const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
+const LOT_PROFIT_TARGET_PCT = 15; // Total entry amount ka 15%
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
 const MIN_3M_EMA_SPREAD = 4.0;
@@ -662,10 +663,13 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     }
 
     const actualLots = Math.max(1, Math.round(qty / picked.lotSize));
+    const totalEntryAmount = Number((actualEntryPrice * qty).toFixed(2));
+    const targetProfitRs = Number((totalEntryAmount * (LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
     const nowObj = new Date();
     state.activeTrade = {
       symbol: picked.symbol, direction, strike: picked.strike, moneyness: picked.moneyness, product: KITE_ORDER_PRODUCT,
       lots: actualLots, qty, entryPrice: actualEntryPrice, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
+      totalEntryAmount, targetProfitRs, profitPctOnAmt: 0, target15Hit: false, holdMode: false,
       sl: Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2)), costLocked: false,
       trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, isRealOrder, orderId, entryCharges, exitRetryNeeded: false,
       entryDate: getTodayIstKey(), entryTime: formatIstTime(nowObj), openedAt: nowObj.toISOString(), reason: customReason
@@ -750,7 +754,12 @@ async function manageOpenPosition() {
     return;
   }
 
-  const gainPct = Number(t.entryPrice) > 0 ? ((gainPts / Number(t.entryPrice)) * 100) : 0;
+  // --- Total 1-Lot Entry Amount ka 15% Profit Target & Hold/Exit Logic ---
+  const totalEntryAmount = Number(t.entryPrice || 0) * Math.max(1, Number(t.qty || state.lotSize || DEFAULT_LOT_SIZE));
+  const targetProfitRs = Number((totalEntryAmount * (LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
+  const currentProfitRs = Number((gainPts * Math.max(1, Number(t.qty || state.lotSize || DEFAULT_LOT_SIZE))).toFixed(2));
+  const profitPctOnAmt = totalEntryAmount > 0 ? Number(((currentProfitRs / totalEntryAmount) * 100).toFixed(2)) : 0;
+
   const ind = state.indicators || {}, adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
   const tf5m = ind.trends?.tf5m || "NO DATA", tf3m = ind.trends?.tf3m || "NO DATA";
   const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts;
@@ -761,10 +770,25 @@ async function manageOpenPosition() {
     (t.direction === "PE" && tf5m === "BEARISH" && tf3m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))
   ) && Boolean(sideMom?.strong);
 
-  const isExhaustedMove = gainPct >= 24 || (gainPct >= 18 && !isStrongMove);
-  if (isExhaustedMove) {
-    try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · ${isStrongMove ? "Peak Cap" : "Momentum Weak"})`); } catch (_) {}
-    return;
+  t.totalEntryAmount = Number(totalEntryAmount.toFixed(2));
+  t.targetProfitRs = targetProfitRs;
+  t.profitPctOnAmt = profitPctOnAmt;
+  t.target15Hit = currentProfitRs >= targetProfitRs;
+  t.holdMode = false;
+
+  if (currentProfitRs >= targetProfitRs) {
+    if (isStrongMove) {
+      t.holdMode = true;
+      const lockPrice15Pct = Number((t.entryPrice * (1 + LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
+      if (Number(t.sl) < lockPrice15Pct) {
+        t.sl = lockPrice15Pct;
+        savePersistedJournal();
+        pushAlert("TRAIL_SL", `🔒 ${t.symbol} 15% Target Hit (₹${currentProfitRs})! Strong move — HOLDING with SL locked @ ₹${lockPrice15Pct}`);
+      }
+    } else {
+      try { await closeActiveTradePosition(`Target 15% Hit (${profitPctOnAmt}% on Entry Amt · Weak Move Exit)`); } catch (_) {}
+      return;
+    }
   }
 
   if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }

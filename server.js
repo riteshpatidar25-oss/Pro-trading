@@ -17,8 +17,6 @@ const DEFAULT_LOT_SIZE = 75;
 const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
-const ENTRY_AMOUNT_PROFIT_TRIGGER_PCT = 15;
-const ENTRY_AMOUNT_PEAK_CAP_PCT = 24;
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
 const MIN_3M_EMA_SPREAD = 4.0;
@@ -149,7 +147,7 @@ function formatIstTime(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(dateObj);
 }
 function getModeTimeWindows() {
-  return { entryStart: 920, entryCutoff: 1523, squareOff: 1525, label: "09:20-15:23 IST entry - 15:25 IST auto sq-off (NRML)" };
+  return { entryStart: 920, entryCutoff: 1523, squareOff: 1525, label: "09:20–15:23 IST entry · 15:25 IST auto sq-off (NRML)" };
 }
 
 function pushAlert(type, message) {
@@ -493,7 +491,7 @@ function updateOptionPremiumMomentum(symbol, strike, ltp, avgPrice, volume) {
   if (px > peak) { prevPeak = peak; peak = px; higherHigh = true; } else if (px >= prev.lastLtp || px >= peak * 0.96) { higherHigh = true; }
   const aboveVwap = px >= vwap * 0.99, volRising = vol === 0 || vol >= prev.lastVol * 0.95;
   premiumTracker.set(symbol, { lastLtp: px, peakLtp: peak, prevPeakLtp: prevPeak, lastVol: Math.max(prev.lastVol, vol) });
-  return { symbol, strike: Number(strike || 0), ltp: px, vwap: Number(vwap.toFixed(2)), volume: vol, higherHigh, aboveVwap, volRising, weakening: px < peak - 15 || (px < vwap - 6 && px < prev.lastLtp), strong: higherHigh && aboveVwap && volRising, summary: `HH:${higherHigh ? "OK" : "-"} - VWAP:${aboveVwap ? "OK" : "-"} - Vol:${volRising ? "UP" : "-"}` };
+  return { symbol, strike: Number(strike || 0), ltp: px, vwap: Number(vwap.toFixed(2)), volume: vol, higherHigh, aboveVwap, volRising, weakening: px < peak - 15 || (px < vwap - 6 && px < prev.lastLtp), strong: higherHigh && aboveVwap && volRising, summary: `HH:${higherHigh ? "✓" : "•"} · VWAP:${aboveVwap ? "✓" : "•"} · Vol:${volRising ? "↑" : "•"}` };
 }
 
 function evaluateServerSetups() {
@@ -568,20 +566,20 @@ function computeEntryBlockReason(ev, cooldownActive, cooldownMs, dailyCapHit, ce
   if (!state.newsGuard?.safe) return state.newsGuard?.status || "Time Lock";
   if (!ev.marketActive) return "Feed Idle (No New Tick)";
   if (getTodaySlHitsCount() >= MAX_DAILY_SL_HITS) return `Daily SL Cap Hit (${MAX_DAILY_SL_HITS}/${MAX_DAILY_SL_HITS})`;
-  if (dailyCapHit) return "Max Daily Trades Reached";
+  if (getTodayTradesCount() >= clamp(Number(config.maxDailyTrades) || 5, 1, 20)) return `Max Daily Trades Reached`;
   if (cooldownActive) {
     const remSec = Math.max(1, Math.ceil(((lastTradeExitTimestamp + cooldownMs) - Date.now()) / 1000));
     return `Cooldown Active (${Math.floor(remSec / 60)}m ${remSec % 60}s)`;
   }
-  if (ev.ceMet === 8 && ceLockActive) return "8/8 CE Locked - Wait <=6/8 Reset or Super-Strong";
-  if (ev.peMet === 8 && peLockActive) return "8/8 PE Locked - Wait <=6/8 Reset or Super-Strong";
+  if (ev.ceMet === 8 && ceLockActive) return "8/8 CE Locked — Wait ≤6/8 Reset or Super-Strong";
+  if (ev.peMet === 8 && peLockActive) return "8/8 PE Locked — Wait ≤6/8 Reset or Super-Strong";
   if (ev.ceMet === 8 || ev.peMet === 8) {
     if (ev.isChoppy) return "8/8 Hit but Choppy / 3m-5m Mismatch";
     if (confirmSide && confirmTickCount < REQUIRED_CONFIRM_TICKS) return `Confirming ${confirmSide} (${confirmTickCount}/${REQUIRED_CONFIRM_TICKS} ticks)`;
     return "Ready for Next Tick";
   }
-  if (lockedSideAfterExit) return `Lock Active on ${lockedSideAfterExit} (Reset at <=6/8)`;
-  return `Waiting for 8/8 (CE ${ev.ceMet}/8 - PE ${ev.peMet}/8)`;
+  if (lockedSideAfterExit) return `Lock Active on ${lockedSideAfterExit} (Reset at ≤6/8)`;
+  return `Waiting for 8/8 (CE ${ev.ceMet}/8 · PE ${ev.peMet}/8)`;
 }
 
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
@@ -665,18 +663,16 @@ async function openTradePosition(direction, requestedStrike = null, customReason
 
     const actualLots = Math.max(1, Math.round(qty / picked.lotSize));
     const nowObj = new Date();
-    const entryAmount = Number((actualEntryPrice * qty).toFixed(2));
     state.activeTrade = {
       symbol: picked.symbol, direction, strike: picked.strike, moneyness: picked.moneyness, product: KITE_ORDER_PRODUCT,
-      lots: actualLots, qty, entryPrice: actualEntryPrice, entryAmount, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
+      lots: actualLots, qty, entryPrice: actualEntryPrice, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
       sl: Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2)), costLocked: false,
-      trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, unrealizedPctOfEntry: 0,
-      isRealOrder, orderId, entryCharges, exitRetryNeeded: false,
+      trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, isRealOrder, orderId, entryCharges, exitRetryNeeded: false,
       entryDate: getTodayIstKey(), entryTime: formatIstTime(nowObj), openedAt: nowObj.toISOString(), reason: customReason
     };
     confirmSide = null; confirmTickCount = 0;
     savePersistedJournal();
-    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} (${actualLots}L/${qty}Q - Rs.${entryAmount}) @ Rs.${actualEntryPrice}`);
+    pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} (${actualLots}L/${qty}Q) @ ₹${actualEntryPrice}`);
     return state.activeTrade;
   } finally { isPositionActionBusy = false; }
 }
@@ -726,7 +722,7 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
     lastTradeExitTimestamp = Date.now();
     recomputePaperWallet();
     savePersistedJournal();
-    pushAlert("EXIT", `EXIT ${closed.symbol} (${calc.points >= 0 ? "+" : ""}${calc.points} pts) - Net ${closed.netPnl >= 0 ? "+" : ""}Rs.${closed.netPnl}`);
+    pushAlert("EXIT", `EXIT ${closed.symbol} (${calc.points >= 0 ? "+" : ""}${calc.points} pts) · Net ${closed.netPnl >= 0 ? "+" : ""}₹${closed.netPnl}`);
     return closed;
   } finally { isPositionActionBusy = false; }
 }
@@ -738,11 +734,7 @@ async function manageOpenPosition() {
   const liveLtp = row ? Number(t.direction === "PE" ? row.peLtp : row.ceLtp) : Number(t.ltp);
   if (liveLtp > 0) { t.ltp = liveLtp; if (liveLtp > Number(t.peakLtp || t.entryPrice)) t.peakLtp = liveLtp; }
   const gainPts = Number((t.ltp - t.entryPrice).toFixed(2));
-  const entryAmount = Math.max(1, Number(t.entryAmount || (Number(t.entryPrice || 0) * Number(t.qty || DEFAULT_LOT_SIZE))));
-  t.entryAmount = entryAmount;
   t.unrealizedPnl = Number((gainPts * t.qty).toFixed(2));
-  const entryProfitPct = Number(((t.unrealizedPnl / entryAmount) * 100).toFixed(2));
-  t.unrealizedPctOfEntry = entryProfitPct;
 
   if (t.isRealOrder && state.connected && (Date.now() - lastKitePosSyncAt >= 15000)) {
     lastKitePosSyncAt = Date.now();
@@ -758,6 +750,7 @@ async function manageOpenPosition() {
     return;
   }
 
+  const gainPct = Number(t.entryPrice) > 0 ? ((gainPts / Number(t.entryPrice)) * 100) : 0;
   const ind = state.indicators || {}, adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
   const tf5m = ind.trends?.tf5m || "NO DATA", tf3m = ind.trends?.tf3m || "NO DATA";
   const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts;
@@ -768,16 +761,13 @@ async function manageOpenPosition() {
     (t.direction === "PE" && tf5m === "BEARISH" && tf3m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))
   ) && Boolean(sideMom?.strong);
 
-  if (entryProfitPct >= ENTRY_AMOUNT_PEAK_CAP_PCT) {
-    try { await closeActiveTradePosition(`Entry-Amt Peak Cap (${entryProfitPct.toFixed(1)}% of Rs.${entryAmount})`); } catch (_) {}
-    return;
-  }
-  if (entryProfitPct >= ENTRY_AMOUNT_PROFIT_TRIGGER_PCT && !isStrongMove) {
-    try { await closeActiveTradePosition(`15% Entry-Amt Exit (No Dum - ${entryProfitPct.toFixed(1)}%)`); } catch (_) {}
+  const isExhaustedMove = gainPct >= 24 || (gainPct >= 18 && !isStrongMove);
+  if (isExhaustedMove) {
+    try { await closeActiveTradePosition(`Target Book (${gainPct.toFixed(1)}% · ${isStrongMove ? "Peak Cap" : "Momentum Weak"})`); } catch (_) {}
     return;
   }
 
-  if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} - SL Rs.${t.sl}`); }
+  if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }
   if (t.peakLtp > t.entryPrice + 10) { const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2)); if (trailed > Number(t.sl)) { t.sl = trailed; savePersistedJournal(); } }
   if (t.ltp <= Number(t.sl)) { try { await closeActiveTradePosition(Number(t.sl) >= Number(t.entryPrice) ? "Trail SL Profit Lock Hit" : "SL Hit"); } catch (_) {} }
 }
@@ -975,7 +965,7 @@ app.post("/api/kill-switch", async (_req, res) => {
   let closedTrade = null;
   try {
     if (state.activeTrade) closedTrade = await closeActiveTradePosition("KILL SWITCH Exit");
-    pushAlert("EXIT", "KILL SWITCH TRIGGERED - Auto Trade OFF");
+    pushAlert("EXIT", "🚨 KILL SWITCH TRIGGERED — Auto Trade OFF");
     res.json({ ok: true, autoTrading: false, closedTrade });
   } catch (err) {
     res.status(500).json({ ok: false, autoTrading: false, error: err.message });

@@ -126,6 +126,7 @@ let isPositionActionBusy = false;
 let isTickLoopRunning = false;
 let confirmSide = null;
 let confirmTickCount = 0;
+let lastEntryBlockReason = "Waiting for 8/8 setup";
 
 function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -229,8 +230,9 @@ function loadPersistedJournal() {
 
 function savePersistedJournal() {
   try {
+    const tmpPath = `${JOURNAL_FILE_PATH}.tmp`;
     fs.writeFileSync(
-      JOURNAL_FILE_PATH,
+      tmpPath,
       JSON.stringify({
         updatedAt: new Date().toISOString(),
         activeTrade: state.activeTrade,
@@ -243,6 +245,7 @@ function savePersistedJournal() {
       }, null, 2),
       "utf8"
     );
+    fs.renameSync(tmpPath, JOURNAL_FILE_PATH);
   } catch (_) {}
 }
 
@@ -555,6 +558,30 @@ function isSuperStrongSide(direction, ev) {
   return ev.tf3m === "BEARISH" && ev.tf5m === "BEARISH" && adxOk && momOk && stretchOk;
 }
 
+function computeEntryBlockReason(ev, cooldownActive, cooldownMs, dailyCapHit, ceLockActive, peLockActive) {
+  if (state.activeTrade) return `Position Open (${state.activeTrade.symbol})`;
+  if (!config.autoTrading) return "Auto Trade OFF";
+  if (config.manualEventBlock) return "Manual Event Pause ON";
+  if (!state.connected) return "Kite Token Pending / Offline";
+  if (!state.newsGuard?.safe) return state.newsGuard?.status || "Time Lock";
+  if (!ev.marketActive) return "Feed Idle (No New Tick)";
+  if (getTodaySlHitsCount() >= MAX_DAILY_SL_HITS) return `Daily SL Cap Hit (${MAX_DAILY_SL_HITS}/${MAX_DAILY_SL_HITS})`;
+  if (getTodayTradesCount() >= clamp(Number(config.maxDailyTrades) || 5, 1, 20)) return `Max Daily Trades Reached`;
+  if (cooldownActive) {
+    const remSec = Math.max(1, Math.ceil(((lastTradeExitTimestamp + cooldownMs) - Date.now()) / 1000));
+    return `Cooldown Active (${Math.floor(remSec / 60)}m ${remSec % 60}s)`;
+  }
+  if (ev.ceMet === 8 && ceLockActive) return "8/8 CE Locked — Wait ≤6/8 Reset or Super-Strong";
+  if (ev.peMet === 8 && peLockActive) return "8/8 PE Locked — Wait ≤6/8 Reset or Super-Strong";
+  if (ev.ceMet === 8 || ev.peMet === 8) {
+    if (ev.isChoppy) return "8/8 Hit but Choppy / 3m-5m Mismatch";
+    if (confirmSide && confirmTickCount < REQUIRED_CONFIRM_TICKS) return `Confirming ${confirmSide} (${confirmTickCount}/${REQUIRED_CONFIRM_TICKS} ticks)`;
+    return "Ready for Next Tick";
+  }
+  if (lockedSideAfterExit) return `Lock Active on ${lockedSideAfterExit} (Reset at ≤6/8)`;
+  return `Waiting for 8/8 (CE ${ev.ceMet}/8 · PE ${ev.peMet}/8)`;
+}
+
 async function verifyKiteOrderFill(orderId, fallbackPrice) {
   if (!kc || !orderId) return { status: "UNKNOWN", avgPrice: fallbackPrice, filledQty: 0, charges: null, reason: "" };
   for (let i = 0; i < 6; i++) {
@@ -805,6 +832,8 @@ async function runMarketTickLoop() {
     else if (peSignalReady && !ceSignalReady) { confirmTickCount = confirmSide === "PE" ? confirmTickCount + 1 : 1; confirmSide = "PE"; }
     else { confirmSide = null; confirmTickCount = 0; }
 
+    lastEntryBlockReason = computeEntryBlockReason(ev, cooldownActive, cooldownMs, dailyCapHit, ceLockActive, peLockActive);
+
     if (config.autoTrading && !config.manualEventBlock && ev.marketActive && !state.activeTrade && !isServerAutoOrderBusy && !isPositionActionBusy && !cooldownActive && !dailyCapHit && !ev.isChoppy && confirmSide && confirmTickCount >= REQUIRED_CONFIRM_TICKS) {
       const sideToBuy = confirmSide;
       const bypassedLock = lockedSideAfterExit === sideToBuy && isSuperStrongSide(sideToBuy, ev);
@@ -846,6 +875,12 @@ app.get("/api/status", (_req, res) => {
   recomputePaperWallet(); evaluateNewsAndTimeGuard();
   const ev = evaluateServerSetups();
   const cooldownMs = clamp(Number(config.cooldownMinutes) || 15, 1, 120) * 60 * 1000;
+  const cooldownActive = lastTradeExitTimestamp > 0 && (Date.now() - lastTradeExitTimestamp) < cooldownMs;
+  const dailyCapHit = getTodayTradesCount() >= clamp(Number(config.maxDailyTrades) || 5, 1, 20) || getTodaySlHitsCount() >= MAX_DAILY_SL_HITS;
+  const ceLockActive = lockedSideAfterExit === "CE" && !isSuperStrongSide("CE", ev);
+  const peLockActive = lockedSideAfterExit === "PE" && !isSuperStrongSide("PE", ev);
+  const entryBlockReason = computeEntryBlockReason(ev, cooldownActive, cooldownMs, dailyCapHit, ceLockActive, peLockActive);
+
   res.json({
     ok: true,
     config: { mode: config.mode, product: KITE_ORDER_PRODUCT, autoTrading: config.autoTrading, manualEventBlock: config.manualEventBlock, trailingMode: config.trailingMode, maxAllocationPct: config.maxAllocationPct, reinvestPct: config.reinvestPct, cooldownMinutes: config.cooldownMinutes, maxDailyTrades: config.maxDailyTrades, capital: config.capital },
@@ -853,6 +888,7 @@ app.get("/api/status", (_req, res) => {
     guards: {
       lockedSideAfterExit,
       overrideReadySide: lockedSideAfterExit && isSuperStrongSide(lockedSideAfterExit, ev) ? lockedSideAfterExit : null,
+      entryBlockReason: entryBlockReason || lastEntryBlockReason,
       cooldownRemainingMs: lastTradeExitTimestamp > 0 ? Math.max(0, (lastTradeExitTimestamp + cooldownMs) - Date.now()) : 0,
       todayTradesCount: getTodayTradesCount(), todaySlHitsCount: getTodaySlHitsCount(),
       confirmSide, confirmTickCount, requiredConfirmTicks: REQUIRED_CONFIRM_TICKS

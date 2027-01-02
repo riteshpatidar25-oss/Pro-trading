@@ -17,7 +17,9 @@ const DEFAULT_LOT_SIZE = 75;
 const MAX_DAILY_SL_HITS = 2;
 const KITE_ORDER_PRODUCT = "NRML";
 const REQUIRED_CONFIRM_TICKS = 2;
-const LOT_PROFIT_TARGET_PCT = 15; // Total entry amount ka 15%
+const LOT_PROFIT_TARGET_PCT = 15;
+const STAGNATION_EXIT_MINUTES = 25;
+const EXPIRY_TIGHT_TIME_HHMM = 1445;
 const JOURNAL_FILE_PATH = process.env.JOURNAL_FILE_PATH || path.join(__dirname, "trades.json");
 
 const MIN_3M_EMA_SPREAD = 4.0;
@@ -688,8 +690,8 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     const nowObj = new Date();
     state.activeTrade = {
       symbol: picked.symbol, direction, strike: picked.strike, moneyness: picked.moneyness, product: KITE_ORDER_PRODUCT,
-      lots: actualLots, qty, entryPrice: actualEntryPrice, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
-      totalEntryAmount, targetProfitRs, profitPctOnAmt: 0, target15Hit: false, holdMode: false,
+      lotSize: picked.lotSize, lots: actualLots, qty, entryPrice: actualEntryPrice, ltp: actualEntryPrice, peakLtp: actualEntryPrice,
+      totalEntryAmount, targetProfitRs, profitPctOnAmt: 0, target15Hit: false, holdMode: false, partialBooked15: false, wideSpreadWarning: false,
       sl: Number(Math.max(1, actualEntryPrice - autoTm.gap).toFixed(2)), costLocked: false,
       trailingMode: `AUTO (${autoTm.mode})`, trailingGap: autoTm.gap, unrealizedPnl: 0, isRealOrder, orderId, entryCharges, exitRetryNeeded: false,
       entryDate: getTodayIstKey(), entryTime: formatIstTime(nowObj), openedAt: nowObj.toISOString(), reason: customReason
@@ -698,6 +700,46 @@ async function openTradePosition(direction, requestedStrike = null, customReason
     savePersistedJournal();
     pushAlert("BUY", `${isRealOrder ? "REAL NRML" : "PAPER"} BUY ${picked.symbol} (${actualLots}L/${qty}Q) @ ₹${actualEntryPrice}`);
     return state.activeTrade;
+  } finally { isPositionActionBusy = false; }
+}
+
+async function partialCloseActiveTrade(bookQty, reason = "15% Partial Book") {
+  const t = state.activeTrade;
+  if (!t || isPositionActionBusy || bookQty <= 0 || bookQty >= t.qty) return null;
+  isPositionActionBusy = true;
+  try {
+    let actualExitPrice = Number(t.ltp || t.entryPrice), exitCharges = null;
+    const tradeProduct = t.product || KITE_ORDER_PRODUCT;
+    if (t.isRealOrder) {
+      if (!kc || !state.connected) throw new Error("Kite offline");
+      const sellResp = await placeKiteSellWithRetry(t.symbol, bookQty, tradeProduct, 3);
+      const fill = await verifyKiteOrderFill(sellResp?.order_id ? String(sellResp.order_id) : "", actualExitPrice);
+      if (fill.status === "REJECTED" || fill.status === "CANCELLED") throw new Error(`Kite partial SELL rejected: ${fill.reason}`);
+      actualExitPrice = fill.avgPrice;
+      if (typeof fill.charges === "number") exitCharges = fill.charges;
+      await refreshMarginsIfNeeded(true);
+    }
+    const calc = calcCharges(t.entryPrice, actualExitPrice, bookQty, exitCharges);
+    const now = new Date(), closeDateStr = getTodayIstKey();
+    state.tradeHistory.unshift({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, time: formatIstTime(now),
+      entryDate: t.entryDate || closeDateStr, entryTime: t.entryTime || "", date: closeDateStr, closedAt: now.toISOString(),
+      reason, symbol: t.symbol, moneyness: t.moneyness || "", product: tradeProduct,
+      mode: t.isRealOrder ? "LIVE" : "PAPER", isRealOrder: Boolean(t.isRealOrder), qty: bookQty,
+      entryPrice: t.entryPrice, exitPrice: actualExitPrice, points: calc.points,
+      grossPnl: calc.grossPnl, charges: calc.charges, chargeSource: calc.chargeSource, netPnl: calc.netPnl
+    });
+    if (state.tradeHistory.length > 200) state.tradeHistory.length = 200;
+    const ls = Number(t.lotSize || state.lotSize || DEFAULT_LOT_SIZE);
+    t.qty = Math.max(ls, t.qty - bookQty);
+    t.lots = Math.max(1, Math.round(t.qty / ls));
+    t.partialBooked15 = true;
+    t.totalEntryAmount = Number((t.entryPrice * t.qty).toFixed(2));
+    t.targetProfitRs = Number((t.totalEntryAmount * (LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
+    recomputePaperWallet();
+    savePersistedJournal();
+    pushAlert("EXIT", `PARTIAL EXIT ${t.symbol} (${bookQty}Q) · Net ${calc.netPnl >= 0 ? "+" : ""}₹${calc.netPnl} · Runner ${t.qty}Q active`);
+    return t;
   } finally { isPositionActionBusy = false; }
 }
 
@@ -754,11 +796,30 @@ async function closeActiveTradePosition(reason = "Manual Exit", skipBrokerSell =
 async function manageOpenPosition() {
   const t = state.activeTrade;
   if (!t || isPositionActionBusy) return;
+
   const row = (state.optionChain || []).find(r => r.ceSymbol === t.symbol || r.peSymbol === t.symbol);
   const liveLtp = row ? Number(t.direction === "PE" ? row.peLtp : row.ceLtp) : Number(t.ltp);
-  if (liveLtp > 0) { t.ltp = liveLtp; if (liveLtp > Number(t.peakLtp || t.entryPrice)) t.peakLtp = liveLtp; }
+  const liveSpread = row ? Number(t.direction === "PE" ? row.peSpread : row.ceSpread) : 0;
+
+  if (liveLtp > 0) {
+    t.ltp = liveLtp;
+    if (liveLtp > Number(t.peakLtp || t.entryPrice)) t.peakLtp = liveLtp;
+  }
+
+  const ls = Number(t.lotSize || state.lotSize || DEFAULT_LOT_SIZE);
+  const qty = Math.max(1, Number(t.qty || ls));
   const gainPts = Number((t.ltp - t.entryPrice).toFixed(2));
-  t.unrealizedPnl = Number((gainPts * t.qty).toFixed(2));
+  t.unrealizedPnl = Number((gainPts * qty).toFixed(2));
+
+  // Slippage / spread check + auto retry for failed LIVE exits
+  const spreadLimit = Math.max(5, Number(t.ltp || 0) * 0.03);
+  t.wideSpreadWarning = Boolean(t.isRealOrder && liveSpread > spreadLimit);
+
+  if (t.isRealOrder && t.exitRetryNeeded && state.connected && (Date.now() - lastAutoExitRetryAt >= 5000)) {
+    lastAutoExitRetryAt = Date.now();
+    try { await closeActiveTradePosition("Auto Retry Exit (Previous SELL Failed)"); } catch (_) {}
+    return;
+  }
 
   if (t.isRealOrder && state.connected && (Date.now() - lastKitePosSyncAt >= 15000)) {
     lastKitePosSyncAt = Date.now();
@@ -767,28 +828,43 @@ async function manageOpenPosition() {
     else if (liveQty > 0 && liveQty < t.qty) { t.qty = liveQty; savePersistedJournal(); }
   }
 
+  const hhmm = getCurrentIstHhmm();
   const win = getModeTimeWindows();
-  if (getCurrentIstHhmm() >= win.squareOff && Date.now() - lastAutoExitRetryAt >= 5000) {
+  if (hhmm >= win.squareOff && Date.now() - lastAutoExitRetryAt >= 5000) {
     lastAutoExitRetryAt = Date.now();
     try { await closeActiveTradePosition("Auto Square-Off (15:25 IST)"); } catch (_) {}
     return;
   }
 
-  // --- Total 1-Lot Entry Amount ka 15% Profit Target & Hold/Exit Logic ---
-  const totalEntryAmount = Number(t.entryPrice || 0) * Math.max(1, Number(t.qty || state.lotSize || DEFAULT_LOT_SIZE));
-  const targetProfitRs = Number((totalEntryAmount * (LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
-  const currentProfitRs = Number((gainPts * Math.max(1, Number(t.qty || state.lotSize || DEFAULT_LOT_SIZE))).toFixed(2));
-  const profitPctOnAmt = totalEntryAmount > 0 ? Number(((currentProfitRs / totalEntryAmount) * 100).toFixed(2)) : 0;
-
-  const ind = state.indicators || {}, adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
-  const tf5m = ind.trends?.tf5m || "NO DATA", tf3m = ind.trends?.tf3m || "NO DATA";
+  // Time-based stagnation exit
+  const openedMs = t.openedAt ? new Date(t.openedAt).getTime() : 0;
+  const ageMin = openedMs > 0 ? (Date.now() - openedMs) / 60000 : 0;
+  const ind = state.indicators || {};
+  const adx14 = typeof ind.adx14 === "number" ? ind.adx14 : null;
+  const tf5m = ind.trends?.tf5m || "NO DATA";
+  const tf3m = ind.trends?.tf3m || "NO DATA";
   const ema3m = typeof ind.ema3mSpreadPts === "number" ? ind.ema3mSpreadPts : ind.emaSpreadPts;
   const vwapDiff = typeof ind.vwapDiffPts === "number" ? ind.vwapDiffPts : null;
   const sideMom = t.direction === "PE" ? state.premiumMomentum?.pe : state.premiumMomentum?.ce;
+
   const isStrongMove = adx14 !== null && adx14 >= 24 && (
     (t.direction === "CE" && tf5m === "BULLISH" && tf3m === "BULLISH" && (typeof ema3m !== "number" || ema3m >= 6) && (vwapDiff === null || vwapDiff >= 10)) ||
     (t.direction === "PE" && tf5m === "BEARISH" && tf3m === "BEARISH" && (typeof ema3m !== "number" || ema3m <= -6) && (vwapDiff === null || vwapDiff <= -10))
   ) && Boolean(sideMom?.strong);
+
+  const entryPctMove = Number(t.entryPrice) > 0 ? (gainPts / Number(t.entryPrice)) * 100 : 0;
+  if (ageMin >= STAGNATION_EXIT_MINUTES && Math.abs(entryPctMove) < 6 && (adx14 === null || adx14 < 18) && !isStrongMove) {
+    try { await closeActiveTradePosition(`Stagnation Exit (${Math.round(ageMin)}m flat · weak ADX)`); } catch (_) {}
+    return;
+  }
+
+  // Total entry amount ka 15% target (multi-lot partial book vs 1-lot movement HOLD/EXIT)
+  const totalEntryAmount = Number(t.entryPrice || 0) * qty;
+  const targetProfitRs = Number((totalEntryAmount * (LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
+  const currentProfitRs = Number((gainPts * qty).toFixed(2));
+  const profitPctOnAmt = totalEntryAmount > 0 ? Number(((currentProfitRs / totalEntryAmount) * 100).toFixed(2)) : 0;
+  const lots = Math.max(1, Number(t.lots || Math.round(qty / ls)));
+  const lock15Price = Number((t.entryPrice * (1 + LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
 
   t.totalEntryAmount = Number(totalEntryAmount.toFixed(2));
   t.targetProfitRs = targetProfitRs;
@@ -797,23 +873,61 @@ async function manageOpenPosition() {
   t.holdMode = false;
 
   if (currentProfitRs >= targetProfitRs) {
-    if (isStrongMove) {
+    if (lots > 1 && !t.partialBooked15) {
+      const bookLots = Math.max(1, Math.floor(lots / 2));
+      const bookQty = Math.min(qty - ls, bookLots * ls);
+      if (bookQty > 0) {
+        try {
+          await partialCloseActiveTrade(bookQty, `15% Multi-Lot Partial Book (${profitPctOnAmt}%)`);
+          if (state.activeTrade && Number(state.activeTrade.sl) < lock15Price) {
+            state.activeTrade.sl = lock15Price;
+            savePersistedJournal();
+          }
+          return;
+        } catch (err) {
+          pushAlert("EXIT", `Partial book failed (${t.symbol}): ${err.message}`);
+        }
+      }
+    } else if (isStrongMove) {
       t.holdMode = true;
-      const lockPrice15Pct = Number((t.entryPrice * (1 + LOT_PROFIT_TARGET_PCT / 100)).toFixed(2));
-      if (Number(t.sl) < lockPrice15Pct) {
-        t.sl = lockPrice15Pct;
+      if (Number(t.sl) < lock15Price) {
+        t.sl = lock15Price;
         savePersistedJournal();
-        pushAlert("TRAIL_SL", `🔒 ${t.symbol} 15% Target Hit (₹${currentProfitRs})! Strong move — HOLDING with SL locked @ ₹${lockPrice15Pct}`);
+        pushAlert("TRAIL_SL", `🔒 ${t.symbol} 15% Hit (Strong Move) — HOLDING, SL ≥ ₹${t.sl}`);
       }
     } else {
-      try { await closeActiveTradePosition(`Target 15% Hit (${profitPctOnAmt}% on Entry Amt · Weak Move Exit)`); } catch (_) {}
+      try { await closeActiveTradePosition(`Target 15% Hit (${profitPctOnAmt}% · Weak Move Exit)`); } catch (_) {}
       return;
     }
   }
 
-  if (!t.costLocked && gainPts >= 12) { t.costLocked = true; t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2))); savePersistedJournal(); pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`); }
-  if (t.peakLtp > t.entryPrice + 10) { const trailed = Number((t.peakLtp - Number(t.trailingGap || 22)).toFixed(2)); if (trailed > Number(t.sl)) { t.sl = trailed; savePersistedJournal(); } }
-  if (t.ltp <= Number(t.sl)) { try { await closeActiveTradePosition(Number(t.sl) >= Number(t.entryPrice) ? "Trail SL Profit Lock Hit" : "SL Hit"); } catch (_) {} }
+  // Expiry / afternoon decay guard
+  const isExpiryDay = Boolean(state.activeExpiry && state.activeExpiry === getTodayIstKey());
+  const decayFactor = (hhmm >= EXPIRY_TIGHT_TIME_HHMM || isExpiryDay) ? 0.72 : 1.0;
+  const baseGap = Number(t.trailingGap || 22) * decayFactor;
+  const runnerGap = t.target15Hit
+    ? (isStrongMove ? Math.max(10, baseGap * 0.75) : Math.max(8, baseGap * 0.55))
+    : baseGap;
+
+  // Normal cost lock (NO breakeven charges buffer)
+  if (!t.costLocked && gainPts >= 12) {
+    t.costLocked = true;
+    t.sl = Math.max(Number(t.sl), Number((t.entryPrice + 3).toFixed(2)));
+    savePersistedJournal();
+    pushAlert("TRAIL_SL", `Cost Locked ${t.symbol} · SL ₹${t.sl}`);
+  }
+
+  if (t.peakLtp > t.entryPrice + 10) {
+    const trailed = Number((t.peakLtp - runnerGap).toFixed(2));
+    if (trailed > Number(t.sl)) {
+      t.sl = trailed;
+      savePersistedJournal();
+    }
+  }
+
+  if (t.ltp <= Number(t.sl)) {
+    try { await closeActiveTradePosition(Number(t.sl) >= Number(t.entryPrice) ? "Runner Trail / Profit Lock Hit" : "SL Hit"); } catch (_) {}
+  }
 }
 
 async function runMarketTickLoop() {
